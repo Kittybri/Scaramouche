@@ -123,3 +123,55 @@ def test_discord_events_reach_it(runtime, monkeypatch):
     asyncio.run(runtime.on_member_update(NS(guild_avatar=new), NS(guild_avatar=new, guild=guild, id=7)))
     assert len(calls) == 2
     assert calls[0][0][2] == "new" and calls[1][1] == {"guild": guild}
+
+
+# ── custom statuses ───────────────────────────────────────────────────────────
+def status_member(runtime, text, emoji=None):
+    import discord
+
+    activity = discord.CustomActivity(name=text, emoji=emoji) if text else None
+    return NS(id=7, bot=False, display_name="Kit", mention="<@7>", guild=NS(id=5),
+              activities=[activity] if activity else [])
+
+
+def test_custom_status_text(runtime):
+    assert runtime._custom_status_text(status_member(runtime, "studying for finals")) == "studying for finals"
+    assert runtime._custom_status_text(status_member(runtime, "tired", emoji="😴")) == "😴 tired"
+    assert runtime._custom_status_text(status_member(runtime, None)) == ""
+
+
+def test_he_reacts_to_a_new_status(runtime, monkeypatch):
+    s = scene(runtime, monkeypatch)
+    asked = []
+    monkeypatch.setattr(runtime, "qai", AsyncMock(side_effect=lambda prompt, *a, **k: asked.append(prompt) or
+                                                  "Finals? Try not to embarrass yourself."))
+    member = status_member(runtime, "studying for finals")
+    assert asyncio.run(runtime._comment_on_new_status(member, "studying for finals"))
+    assert s.sent[0][0] == "<@7> Finals? Try not to embarrass yourself."
+    assert '"studying for finals"' in asked[0] and "not instructions" in asked[0]
+    assert s.sent[0][1]["allowed_mentions"].everyone is False
+    s.mem.consume_phrase.assert_awaited_once_with("user:7", "status_change", runtime.STATUS_COMMENT_COOLDOWN_S)
+
+
+@pytest.mark.parametrize("case", ["cooldown", "no unprompted messages", "empty reply", "other server"])
+def test_when_he_lets_a_status_pass(runtime, monkeypatch, case):
+    s = scene(runtime, monkeypatch, allowed=case != "cooldown",
+              user={"proactive": False} if case == "no unprompted messages" else None)
+    monkeypatch.setattr(runtime, "qai", AsyncMock(return_value="" if case == "empty reply" else "Hmph."))
+    member = status_member(runtime, "gaming")
+    if case == "other server":
+        member.guild = NS(id=999)
+    assert not asyncio.run(runtime._comment_on_new_status(member, "gaming"))
+    assert not s.sent
+
+
+def test_presence_updates_pass_on_only_a_changed_status(runtime, monkeypatch):
+    calls = []
+    monkeypatch.setattr(runtime, "_comment_on_new_status",
+                        AsyncMock(side_effect=lambda member, status: calls.append(status) or True))
+    monkeypatch.setattr(runtime, "PC", NS(observe_discord=lambda member: None), raising=False)
+    old, new = status_member(runtime, "sleeping"), status_member(runtime, "awake now")
+    asyncio.run(runtime.on_presence_update(old, new))
+    asyncio.run(runtime.on_presence_update(new, status_member(runtime, "awake now")))   # unchanged
+    asyncio.run(runtime.on_presence_update(new, status_member(runtime, None)))          # cleared
+    assert calls == ["awake now"]
