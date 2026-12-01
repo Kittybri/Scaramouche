@@ -1,0 +1,125 @@
+"""The bots notice a new profile picture (owner's request, December 2026; both bots share this file)."""
+
+import asyncio
+import importlib
+import sys
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+
+@pytest.fixture
+def runtime(monkeypatch, tmp_path):
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    import memory as memory_module
+
+    for attr, value in (("_data_dir", str(tmp_path)), ("DB_PATH", str(tmp_path / "bot.db")),
+                        ("SHARED_DB_PATH", str(tmp_path / "shared.db"))):
+        if hasattr(memory_module, attr):
+            monkeypatch.setattr(memory_module, attr, value)
+    if "bot" not in sys.modules:
+        asyncio.set_event_loop(asyncio.new_event_loop())
+    return importlib.import_module("bot")
+
+
+class Asset:
+    def __init__(self, key):
+        self.key, self.read_args = key, None
+
+    def replace(self, **kwargs):
+        self.read_args = kwargs
+        return self
+
+    async def read(self):
+        return b"\x89PNG picture"
+
+
+def scene(runtime, monkeypatch, *, user=None, partner=None, allowed=True, vision="Cherry blossoms? How sentimental."):
+    sent = []
+    channel = NS(id=20, send=AsyncMock(side_effect=lambda text, **kw: sent.append((text, kw))),
+                 permissions_for=lambda me: NS(view_channel=True, send_messages=True))
+    member = NS(id=7, bot=False, display_name="Kit", mention="<@7>")
+    guild = NS(id=5, me=NS(id=1), get_member=lambda uid: {7: member, runtime.PARTNER_BOT_ID: partner}.get(uid))
+    channel.guild = guild
+    mem = NS(get_user=AsyncMock(return_value={"mood": 2} if user is None else user),
+             get_user_last_channel=AsyncMock(return_value=20),
+             consume_phrase=AsyncMock(return_value=allowed))
+    monkeypatch.setattr(runtime, "mem", mem)
+    monkeypatch.setattr(runtime.bot, "get_channel", lambda cid: channel if cid == 20 else None)
+    monkeypatch.setattr(runtime, "_is_in_quiet_hours", lambda user: False)
+    monkeypatch.setattr(runtime, "build_system", lambda *a, **k: "SYSTEM")
+    seen = Mock()
+
+    async def look(**kwargs):
+        seen(**kwargs)
+        if isinstance(vision, Exception):
+            raise vision
+        return vision
+
+    monkeypatch.setattr(runtime, "_vision_image_reply", look)
+    return NS(sent=sent, member=member, guild=guild, mem=mem, seen=seen)
+
+
+def test_he_looks_at_the_new_picture_and_says_something(runtime, monkeypatch):
+    s = scene(runtime, monkeypatch)
+    asset = Asset("a_new")
+    assert asyncio.run(runtime._comment_on_new_avatar(s.member, asset, "a_new"))
+    text, kwargs = s.sent[0]
+    assert text == "<@7> Cherry blossoms? How sentimental."
+    assert asset.read_args == {"size": 256, "format": "png"}
+    assert s.seen.call_args.kwargs["image_bytes"] == b"\x89PNG picture"
+    assert "profile picture" in s.seen.call_args.kwargs["prompt"]
+    assert kwargs["allowed_mentions"].everyone is False and kwargs["allowed_mentions"].roles is False
+    s.mem.consume_phrase.assert_awaited_once_with("user:7", "avatar_change", runtime.AVATAR_COMMENT_COOLDOWN_S)
+
+
+def test_a_failed_look_still_gets_an_in_character_line(runtime, monkeypatch):
+    s = scene(runtime, monkeypatch, vision=RuntimeError("vision down"))
+    assert asyncio.run(runtime._comment_on_new_avatar(s.member, Asset("k"), "k"))
+    assert s.sent[0][0].startswith("<@7> ") and len(s.sent[0][0]) > 10
+
+
+@pytest.mark.parametrize("case", ["cooldown", "no unprompted messages", "unknown person", "bot account"])
+def test_when_he_stays_quiet(runtime, monkeypatch, case):
+    s = scene(runtime, monkeypatch, allowed=case != "cooldown",
+              user={"proactive": False} if case == "no unprompted messages" else ({} if case == "unknown person" else None))
+    if case == "bot account":
+        s.member.bot = True
+    assert not asyncio.run(runtime._comment_on_new_avatar(s.member, Asset("k"), "k"))
+    assert not s.sent
+
+
+def test_only_one_of_the_two_bots_comments_on_a_change(runtime, monkeypatch):
+    guild = NS(get_member=lambda uid: NS(status="online"))
+    monkeypatch.setattr(runtime, "PARTNER_BOT_ID", 99)
+    picks = []
+    for key in ("a1", "b2", "c3", "d4", "e5", "f6"):
+        turns = []
+        for name in ("scaramouche", "wanderer"):
+            monkeypatch.setattr(runtime, "BOT_NAME", name)
+            turns.append(runtime._avatar_turn_is_mine(7, key, guild))
+        assert turns.count(True) == 1, key
+        picks.append(turns.index(True))
+    assert set(picks) == {0, 1}  # sometimes one, sometimes the other
+
+
+def test_with_the_other_bot_away_this_one_always_comments(runtime, monkeypatch):
+    monkeypatch.setattr(runtime, "PARTNER_BOT_ID", 99)
+    for guild in (NS(get_member=lambda uid: None), NS(get_member=lambda uid: NS(status="offline"))):
+        assert all(runtime._avatar_turn_is_mine(7, key, guild) for key in ("a1", "b2", "c3", "d4"))
+
+
+def test_discord_events_reach_it(runtime, monkeypatch):
+    calls = []
+    monkeypatch.setattr(runtime, "_comment_on_new_avatar",
+                        AsyncMock(side_effect=lambda *a, **k: calls.append((a, k)) or True))
+    new, old = Asset("new"), Asset("old")
+    asyncio.run(runtime.on_user_update(NS(avatar=old), NS(avatar=new, id=7)))
+    asyncio.run(runtime.on_user_update(NS(avatar=new), NS(avatar=new, id=7)))     # name change only
+    asyncio.run(runtime.on_user_update(NS(avatar=old), NS(avatar=None, id=7)))    # picture removed
+    guild = NS(id=5)
+    asyncio.run(runtime.on_member_update(NS(guild_avatar=None), NS(guild_avatar=new, guild=guild, id=7)))
+    asyncio.run(runtime.on_member_update(NS(guild_avatar=new), NS(guild_avatar=new, guild=guild, id=7)))
+    assert len(calls) == 2
+    assert calls[0][0][2] == "new" and calls[1][1] == {"guild": guild}

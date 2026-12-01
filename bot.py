@@ -3116,6 +3116,91 @@ async def on_presence_update(before, after):
         log_error("presence_commentary", exc)
 
 
+# ── New profile pictures ──────────────────────────────────────────────────────
+# When someone changes their profile picture, one of the two bots looks at it and says something in character, in the
+# channel where that person last talked. Both bots compute the same choice of who speaks, so a change gets one
+# comment; if the other bot is not in that server or is offline, this one always speaks.
+AVATAR_COMMENT_COOLDOWN_S = 6 * 3600
+
+
+def _avatar_turn_is_mine(user_id: int, avatar_key: str, guild) -> bool:
+    import zlib
+
+    partner = guild.get_member(PARTNER_BOT_ID) if PARTNER_BOT_ID and guild else None
+    if partner is None or str(getattr(partner, "status", "offline")) == "offline":
+        return True
+    mine = 0 if BOT_NAME.lower() == "scaramouche" else 1
+    return zlib.crc32(f"{user_id}:{avatar_key}".encode()) % 2 == mine
+
+
+async def _comment_on_new_avatar(person, asset, avatar_key: str, guild=None) -> bool:
+    """Look at a new profile picture and react to it once; returns whether a comment was sent."""
+    try:
+        if getattr(person, "bot", False) or asset is None or not avatar_key:
+            return False
+        user = await mem.get_user(person.id)
+        if not user or not user.get("proactive", True) or _is_in_quiet_hours(user):
+            return False
+        channel_id = await mem.get_user_last_channel(person.id)
+        channel = bot.get_channel(channel_id) if channel_id else None
+        here = getattr(channel, "guild", None)
+        if not here or (guild is not None and here.id != guild.id):
+            return False
+        member = here.get_member(person.id)
+        me = here.me
+        perms = channel.permissions_for(me) if me else None
+        if member is None or not perms or not perms.view_channel or not perms.send_messages:
+            return False
+        if not _avatar_turn_is_mine(member.id, avatar_key, here):
+            return False
+        if not await mem.consume_phrase(f"user:{member.id}", "avatar_change", AVATAR_COMMENT_COOLDOWN_S):
+            return False
+        line = ""
+        try:
+            image = await asyncio.wait_for(asset.replace(size=256, format="png").read(), timeout=15)
+            system = build_system(user, member.display_name, bool(OWNER_ID and member.id == OWNER_ID))
+            line = await _vision_image_reply(
+                prompt=(
+                    f"{member.display_name} just changed their Discord profile picture to this image. "
+                    "React as Scaramouche: say what you notice about the new picture, in character. "
+                    f"MOOD:{user.get('mood', 0)}. NO asterisk actions. 1-2 sentences. "
+                    "Do not try to identify a real person in it, and do not mock anyone's body."
+                ),
+                system=system,
+                image_bytes=image,
+                mime_type="image/png",
+                max_chars=400,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log_error("avatar_comment_vision", exc)
+        line = (line or "").strip() or "A new face for the same old you. Hmph. I noticed, not that it matters."
+        await channel.send(
+            f"{member.mention} {line}",
+            allowed_mentions=discord.AllowedMentions(users=[member], roles=False, everyone=False),
+        )
+        return True
+    except (discord.Forbidden, discord.HTTPException) as exc:
+        log_error("avatar_comment", exc)
+        return False
+
+
+@bot.event
+async def on_user_update(before, after):
+    """A new main profile picture."""
+    if before.avatar != after.avatar and after.avatar is not None:
+        await _comment_on_new_avatar(after, after.avatar, after.avatar.key)
+
+
+@bot.event
+async def on_member_update(before, after):
+    """A new server-only profile picture."""
+    old, new = getattr(before, "guild_avatar", None), getattr(after, "guild_avatar", None)
+    if old != new and new is not None:
+        await _comment_on_new_avatar(after, new, new.key, guild=after.guild)
+
+
 @bot.event
 async def on_member_join(member):
     try:
