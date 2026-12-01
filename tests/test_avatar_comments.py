@@ -175,3 +175,35 @@ def test_presence_updates_pass_on_only_a_changed_status(runtime, monkeypatch):
     asyncio.run(runtime.on_presence_update(new, status_member(runtime, "awake now")))   # unchanged
     asyncio.run(runtime.on_presence_update(new, status_member(runtime, None)))          # cleared
     assert calls == ["awake now"]
+
+
+# ── games and songs: written fresh, not two fixed sentences ──────────────────
+def presence_member(game):
+    import discord
+
+    return NS(id=7, bot=False, display_name="Kit", mention="<@7>", guild=NS(id=5),
+              activities=[discord.Game(name=game)] if game else [])
+
+
+def test_game_comments_are_written_for_the_person(runtime, monkeypatch):
+    s = scene(runtime, monkeypatch)
+    asked = []
+    monkeypatch.setattr(runtime, "qai", AsyncMock(side_effect=lambda prompt, *a, **k: asked.append(prompt) or
+                                                  "Elden Ring again? Die gracefully this time."))
+    monkeypatch.setattr(runtime, "PC", NS(observe_discord=lambda member: None), raising=False)
+    monkeypatch.setattr(runtime.random, "random", lambda: 0.0)
+    monkeypatch.setattr(runtime, "_presence_activity", {})
+    asyncio.run(runtime.on_presence_update(presence_member(None), presence_member("Elden Ring")))
+    assert s.sent and s.sent[0][0] == "<@7> Elden Ring again? Die gracefully this time."
+    assert '"Elden Ring"' in asked[0] and "Kit" in asked[0]
+    assert s.sent[0][1]["allowed_mentions"].everyone is False
+
+
+def test_no_reply_from_the_ai_means_no_comment(runtime, monkeypatch):
+    s = scene(runtime, monkeypatch)
+    monkeypatch.setattr(runtime, "qai", AsyncMock(return_value=""))
+    monkeypatch.setattr(runtime, "PC", NS(observe_discord=lambda member: None), raising=False)
+    monkeypatch.setattr(runtime.random, "random", lambda: 0.0)
+    monkeypatch.setattr(runtime, "_presence_activity", {})
+    asyncio.run(runtime.on_presence_update(presence_member(None), presence_member("Elden Ring")))
+    assert not s.sent
