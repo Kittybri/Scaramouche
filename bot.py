@@ -3278,6 +3278,64 @@ async def on_member_update(before, after):
         await _comment_on_new_avatar(after, new, new.key, guild=after.guild)
 
 
+# ── Talk of profile pictures: a roast of the speaker's own ────────────────────
+_PROFILE_TALK = re.compile(r"\b(?:profiles?|pfps?|avatars?)\b", re.I)
+PFP_ROAST_CHANCE = 0.5
+PFP_ROAST_COOLDOWN_S = 30 * 60
+
+
+async def _maybe_roast_profile_picture(message) -> bool:
+    """Someone mentions profile pictures: half the time, one of the two bots roasts that person's own picture in
+    one short sentence, as a reply. Returns whether a roast was sent."""
+    try:
+        author = message.author
+        guild = getattr(message, "guild", None)
+        content = message.content or ""
+        if getattr(author, "bot", False) or guild is None or content.lstrip().startswith("!"):
+            return False
+        if not _PROFILE_TALK.search(content):
+            return False
+        if not _avatar_turn_is_mine(author.id, f"message:{message.id}", guild):
+            return False
+        if random.random() >= PFP_ROAST_CHANCE:
+            return False
+        user = await mem.get_user(author.id) or {}
+        if not user.get("proactive", True):
+            return False
+        me = guild.me
+        perms = message.channel.permissions_for(me) if me else None
+        if not perms or not perms.view_channel or not perms.send_messages:
+            return False
+        if not await mem.consume_phrase(f"user:{author.id}", "pfp_roast", PFP_ROAST_COOLDOWN_S):
+            return False
+        image = await asyncio.wait_for(author.display_avatar.replace(size=256, format="png").read(), timeout=15)
+        line = await _vision_image_reply(
+            prompt=(
+                f"This is {author.display_name}'s Discord profile picture; they were just talking about profile "
+                "pictures. Roast it as Scaramouche: ONE short sentence, in character, about what is in the picture. "
+                "NO asterisk actions. Do not try to identify a real person in it, and do not mock anyone's body, "
+                "race or disability."
+            ),
+            system=build_system(user, author.display_name, bool(OWNER_ID and author.id == OWNER_ID)),
+            image_bytes=image,
+            mime_type="image/png",
+            max_chars=220,
+        )
+        line = (line or "").strip()
+        if not line:
+            return False
+        await message.reply(line, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
+        return True
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        log_error("pfp_roast", exc)
+        return False
+
+
+bot.add_listener(_maybe_roast_profile_picture, "on_message")
+
+
 @bot.event
 async def on_member_join(member):
     try:

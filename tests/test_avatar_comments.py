@@ -207,3 +207,63 @@ def test_no_reply_from_the_ai_means_no_comment(runtime, monkeypatch):
     monkeypatch.setattr(runtime, "_presence_activity", {})
     asyncio.run(runtime.on_presence_update(presence_member(None), presence_member("Elden Ring")))
     assert not s.sent
+
+
+# ── talk of profile pictures: a roast of the speaker's own ───────────────────
+def roast_message(runtime, content, *, author_bot=False):
+    avatar = Asset("pfp")
+    replies = []
+    author = NS(id=7, bot=author_bot, display_name="Kit", display_avatar=avatar)
+    message = NS(id=123, content=content, author=author,
+                 guild=NS(id=5, me=NS(id=1), get_member=lambda uid: None),
+                 channel=NS(permissions_for=lambda me: NS(view_channel=True, send_messages=True)),
+                 reply=AsyncMock(side_effect=lambda text, **kw: replies.append((text, kw))))
+    return message, replies, avatar
+
+
+@pytest.mark.parametrize("content", ["new profile pic, thoughts?", "my pfp is so cute", "changing my avatar", "Profile"])
+def test_profile_talk_gets_a_roast_half_the_time(runtime, monkeypatch, content):
+    s = scene(runtime, monkeypatch, vision="A cat in sunglasses. Bold of you to let the cat do the talking.")
+    monkeypatch.setattr(runtime.random, "random", lambda: 0.49)
+    message, replies, avatar = roast_message(runtime, content)
+    assert asyncio.run(runtime._maybe_roast_profile_picture(message))
+    assert replies[0][0] == "A cat in sunglasses. Bold of you to let the cat do the talking."
+    assert replies[0][1]["mention_author"] is False
+    assert avatar.read_args == {"size": 256, "format": "png"}
+    assert "ONE short sentence" in s.seen.call_args.kwargs["prompt"]
+    s.mem.consume_phrase.assert_awaited_once_with("user:7", "pfp_roast", runtime.PFP_ROAST_COOLDOWN_S)
+
+
+def test_the_other_half_of_the_time_no_roast(runtime, monkeypatch):
+    s = scene(runtime, monkeypatch)
+    monkeypatch.setattr(runtime.random, "random", lambda: 0.5)
+    message, replies, _ = roast_message(runtime, "new pfp")
+    assert not asyncio.run(runtime._maybe_roast_profile_picture(message)) and not replies
+    assert runtime.PFP_ROAST_CHANCE == 0.5
+
+
+@pytest.mark.parametrize("case", ["unrelated", "command", "bot author", "cooldown", "no unprompted messages", "nothing seen"])
+def test_when_there_is_no_roast(runtime, monkeypatch, case):
+    s = scene(runtime, monkeypatch, allowed=case != "cooldown",
+              user={"proactive": False} if case == "no unprompted messages" else None,
+              vision="" if case == "nothing seen" else "Hmph.")
+    monkeypatch.setattr(runtime.random, "random", lambda: 0.0)
+    content = {"unrelated": "anyone up for a game?", "command": "!profile"}.get(case, "look at my pfp")
+    message, replies, _ = roast_message(runtime, content, author_bot=case == "bot author")
+    assert not asyncio.run(runtime._maybe_roast_profile_picture(message)) and not replies
+
+
+def test_only_one_bot_roasts_a_message(runtime, monkeypatch):
+    monkeypatch.setattr(runtime, "PARTNER_BOT_ID", 99)
+    guild = NS(get_member=lambda uid: NS(status="online"))
+    for message_id in range(20):
+        turns = []
+        for name in ("scaramouche", "wanderer"):
+            monkeypatch.setattr(runtime, "BOT_NAME", name)
+            turns.append(runtime._avatar_turn_is_mine(7, f"message:{message_id}", guild))
+        assert turns.count(True) == 1
+
+
+def test_the_roast_listens_to_every_message(runtime):
+    listeners = runtime.bot.extra_events.get("on_message", [])
+    assert runtime._maybe_roast_profile_picture in listeners
