@@ -1690,7 +1690,7 @@ async def _enrich_response_context(context, world_context):
         raw_state=[
             f"MOOD:{raw.mood}({mood_label(raw.mood)})", f"AFFECTION:{raw.affection}",
             f"TRUST:{raw.trust}", derived.time.prompt,
-            f"len:{derived.response_length_hint}",
+            f"len:{_voice_length_hint(request) or derived.response_length_hint}",
         ],
     )
     fragments.derived_state.append(time_drift_prompt(derived.time.now.hour))
@@ -1827,7 +1827,7 @@ async def _enrich_response_context(context, world_context):
             "UTILITY_PREF: utility mode is off; keep facts natural instead of list-like"
         )
 
-    if request.use_search or needs_search(request.user_message):
+    if _wants_search(request):
         context.grounding_bundle = await _grounded_search_bundle(request.user_message)
         context.search_sources = context.grounding_bundle.source_list
         fragments.factual.append(
@@ -1852,8 +1852,7 @@ async def _enrich_response_context(context, world_context):
     context.duo_prompt = await _duo_prompt_context(
         request.channel_id, request.user_message,
     )
-    if request.channel_obj and hasattr(request.channel_obj, "history"):
-        context.channel_prompt = await fetch_channel_context(request.channel_obj)
+    context.channel_prompt = await _channel_context_for(request)
     environment = heartbeat.last_environment
     if environment and (
         awareness_hint or environment.database_health != "healthy"
@@ -1881,6 +1880,8 @@ def _assemble_response_prompt(context):
         context.interaction, context.user, context.self_dimensions,
         resolved=context.resolved,
     ))
+    if request.voice_call:
+        sections.append(_voice_call_directive(request))
     sections.append(f"{request.display_name}: {request.user_message}")
     base_context = "\n".join(sections)
     repeat_guard = build_prompt_guard(
@@ -1914,6 +1915,50 @@ def _assemble_response_prompt(context):
             "identity, safety, permissions, privacy, home actions, or write authorization. Never "
             "invent personal data when the integration reports unavailable or not configured."
         )
+
+
+# ── Live voice replies ───────────────────────────────────────────────────────
+# A voice reply went through the text pipeline unchanged: a text-chat length hint ("Longer, dramatic"), the voice
+# rules buried in the middle of the prompt, a fetch of the voice channel's text chat, and no idea what others said
+# aloud. The voice rules now come last, right before the line he answers.
+VOICE_LENGTH_HINTS = {
+    "short": "One or two short spoken sentences.",
+    "long": "A few spoken sentences at most (about five).",
+    "story": "If they asked for a story or an explanation, up to about ten spoken sentences; otherwise a few.",
+}
+
+
+def _voice_length_hint(request) -> str:
+    call = getattr(request, "voice_call", None)
+    return VOICE_LENGTH_HINTS.get((call or {}).get("length"), VOICE_LENGTH_HINTS["long"]) if call else ""
+
+
+def _wants_search(request) -> bool:
+    """In a voice call only an explicit "search" / "look it up" searches: a web search added seconds of silence."""
+    if request.use_search:
+        return True
+    if getattr(request, "voice_call", None):
+        return bool(_EXPLICIT_SEARCH.search(request.user_message or ""))
+    return needs_search(request.user_message)
+
+
+async def _channel_context_for(request) -> str:
+    """Recent conversation around the message: for a voice call, what was said aloud (no Discord fetch)."""
+    if getattr(request, "voice_call", None):
+        return (request.voice_call or {}).get("transcript", "")
+    if request.channel_obj and hasattr(request.channel_obj, "history"):
+        return await fetch_channel_context(request.channel_obj)
+    return ""
+
+
+def _voice_call_directive(request) -> str:
+    return (
+        "VOICE_CALL: You are talking out loud in a Discord voice call, and this reply is spoken by text-to-speech. "
+        f"Answer what {request.display_name} just said (the last line). Follow the conversation where it goes, using "
+        "the call transcript for who said what; do not drag back an older topic or request unless they bring it up. "
+        "Speak, don't write: plain sentences, no lists, markdown, emojis, links or stage directions; at most one "
+        "question; use their name rarely. LENGTH: " + _voice_length_hint(request)
+    )
 
 
 def _configured_provider_error(error):
@@ -2160,12 +2205,12 @@ async def get_response(user_id, channel_id, user_message, user, display_name,
                        author_mention, use_search=False, extra_context="",
                        is_owner=False, channel_obj=None, is_dm=False,
                        prior_last_active: float | None = None, defer_delivery=False,
-                       interaction=None):
+                       interaction=None, voice_call=None):
     """Coordinate typed context, generation, learning, and final shaping."""
     request = ResponseRequest(
         user_id, channel_id, user_message, display_name, author_mention,
         use_search, extra_context, is_owner, channel_obj, is_dm,
-        prior_last_active,
+        prior_last_active, voice_call=voice_call,
     )
     interaction = interaction or current_or_classify(
         user_message, user, user_id=user_id, channel_id=channel_id, is_dm=is_dm,
@@ -7088,7 +7133,7 @@ PC = CompanionBot(HOME, INTEGRATION_CONFIG.section("companion"), _pc_vision, _pc
 PC.install()
 
 from voice_conversation.integration import VoiceConversation
-VOICE_CONVERSATION = VoiceConversation(bot, mem, BOT_NAME, get_response, get_audio_with_mood, GROQ_API_KEY, OWNER_ID, _record_delivered_reply, PARTNER_BOT_ID)
+VOICE_CONVERSATION = VoiceConversation(bot, mem, BOT_NAME, get_response, get_audio_with_mood, GROQ_API_KEY, OWNER_ID, _record_delivered_reply, PARTNER_BOT_ID, stt_backup_keys=(GROQ_API_KEY_2, GROQ_API_KEY_3))
 VOICE_CONVERSATION.install()
 from voice_commands import VoiceCommands
 VOICE_COMMANDS = VoiceCommands(VOICE_CONVERSATION).install()

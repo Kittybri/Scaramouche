@@ -17,7 +17,7 @@ from difflib import SequenceMatcher
 from enum import Enum
 
 from . import names
-from .speech import Limits, Segmenter, is_phantom, spoken_pieces
+from .speech import Limits, Segmenter, cap_spoken, is_phantom, speakable, spoken_pieces
 
 _INTERRUPT_ACK_TTS_TIMEOUT = 5.0
 _INTERRUPT_ACK_PLAYBACK_TIMEOUT = 8.0
@@ -46,10 +46,25 @@ _INTERRUPTION_LINES = (
 # Reactions are made this long after joining, once nothing else is being voiced (a join greeting goes first).
 _REACTION_WARMUP_S = 8.0
 
-FREE_LENGTH = "No artificial sentence limit."
+# "No artificial sentence limit" let him monologue for minutes; the longer kind of reply is now a few sentences.
+FREE_LENGTH = (
+    "Say as much as the moment needs, the way people talk, not write: usually a few sentences; longer only for a "
+    "story or an explanation they asked for."
+)
 SHORT_LENGTH = (
-    "Keep this reply short, the way people talk: one to three sentences, unless they asked for a story or an "
+    "Keep this reply short, the way people talk: one or two sentences, unless they asked for a story or an "
     "explanation."
+)
+STORY_LENGTH = (
+    "If they asked for a story or an explanation, tell it the way you would out loud, in up to about ten sentences; "
+    "otherwise keep to a few."
+)
+# The most he says in one reply, whatever the model writes: cut at the last whole sentence that fits.
+SPOKEN_LIMITS = {"short": 300, "long": 600, "story": 1400}
+_ASKS_FOR_LENGTH = re.compile(
+    r"\b(?:(?:tell|give|read)\s+(?:me|us)\b[^.?!]{0,20}?\bstor(?:y|ies)|stor(?:y|ies)\s+(?:time|about)|"
+    r"tell\s+(?:me|us)\s+(?:about\s+(?!it\b)|everything)|(?<!let me )(?<!i'll )explain|describe|in\s+detail|lore)\b",
+    re.I,
 )
 
 
@@ -222,6 +237,7 @@ class Session:
         vad=None,
         on_failed=None,
         mood_of=None,
+        name_of=None,
     ):
         self.channel_id, self.initiator, self.name = channel_id, initiator, name.lower()
         self.backend, self.stt, self.playback = backend, stt, playback
@@ -236,6 +252,10 @@ class Session:
         self.mood_of = mood_of  # async uid -> his mood toward that person (-10..10), for reply length
         self.reaction_audio = {}  # interruption reaction line -> audio made ahead of time
         self.last_spoken = ""  # the last line he voiced, as written
+        self.name_of = name_of  # uid -> display name, for the call transcript
+        # What was said aloud in the call lately, by everyone in it and by him: (time, uid or None for him, text).
+        # His replies only saw his one-on-one history with the speaker, so in a group call he lost track.
+        self.call_log = deque(maxlen=14)
         self.stt_failures, self.stt_failing_since = 0, 0.0
         self.leave_requested = False
         self.leave_task = None
@@ -337,6 +357,8 @@ class Session:
             if self.feature_router:
                 self.feature_router.revoke(uid)
             self.user_interrupt.pop(uid, None)
+            # what they said aloud leaves the call transcript with them
+            self.call_log = deque((line for line in self.call_log if line[1] != uid), maxlen=self.call_log.maxlen)
             self.epochs[uid] += 1
             self.segmenter.users.pop(uid, None)
             if hasattr(self.backend, "revoke"):
@@ -358,6 +380,33 @@ class Session:
                     self.response_task.cancel()
             if uid == self.focus:
                 self.focus, self.focus_until = None, 0
+
+    def note_line(self, uid, text):
+        """Something said aloud in the call (uid None: by him), for the next reply's context."""
+        text = " ".join((text or "").split())[:300]
+        if text:
+            self.call_log.append((time.monotonic(), uid, text))
+
+    def call_transcript(self, window=180):
+        """The last few minutes of the call, oldest first, labelled by speaker ("" if nothing was said)."""
+        now, lines = time.monotonic(), []
+        for at, uid, text in self.call_log:
+            if now - at > window:
+                continue
+            if uid is None:
+                who = f"{self.name.capitalize()} (you)"
+            else:
+                try:
+                    who = (self.name_of(uid) if self.name_of else "") or "Someone"
+                except Exception:
+                    who = "Someone"
+            lines.append(f"{who}: {text}")
+        if not lines:
+            return ""
+        return (
+            "CALL_TRANSCRIPT_BEGIN (said aloud in this voice call, oldest first)\n"
+            + "\n".join(lines) + "\nCALL_TRANSCRIPT_END"
+        )
 
     def echo_of_own_words(self, normalized, started):
         """Someone's microphone picking up the bot's own voice from their loudspeaker.
@@ -578,6 +627,7 @@ class Session:
                 self.metrics["echo_dropped"] += 1
                 self.decision("discarded_echo", uid)
                 continue
+            self.note_line(uid, text)
             if self.leave_requested:
                 continue
             mode = self.user_interrupt.get(uid, self.interrupt_mode)
@@ -794,6 +844,7 @@ class Session:
         self.decision("playback_completed", uid)
         self.recent_outputs.append(re.sub(r"\W+", " ", line.lower()).strip())
         self.spoke_until = time.monotonic()
+        self.note_line(None, line)
         if self.focus == uid:
             self.focus_until = time.monotonic() + 90
         await self.remember(uid, line)
@@ -814,16 +865,25 @@ class Session:
     ):
         start = time.monotonic()
         self.completed, self.total = 0, 0
-        length = FREE_LENGTH
+        mode = "long"
         if self.mood_of and not feature_context and reply_override is None and audio_override is None:
-            try:
-                mood = await self.mood_of(uid)
-            except Exception:
-                mood = 0
-            short = random.random() < short_reply_odds(mood)
-            length = SHORT_LENGTH if short else FREE_LENGTH
-            self.metrics["short_replies" if short else "free_length_replies"] += 1
+            if _ASKS_FOR_LENGTH.search(text or ""):
+                mode = "story"
+                self.metrics["story_replies"] += 1
+            else:
+                try:
+                    mood = await self.mood_of(uid)
+                except Exception:
+                    mood = 0
+                short = random.random() < short_reply_odds(mood)
+                mode = "short" if short else "long"
+                self.metrics["short_replies" if short else "free_length_replies"] += 1
+        length = {"short": SHORT_LENGTH, "long": FREE_LENGTH, "story": STORY_LENGTH}[mode]
         context = "Voice conversation: output spoken dialogue only; no narration or stage directions. " + length
+        context += f" VOICE_LENGTH:{mode}"
+        transcript = self.call_transcript()
+        if transcript:
+            context += "\n" + transcript + "\n"
         context += " " + feature_context
         interrupted = bool(self.interruption and self.interruption["user_id"] == uid)
         acknowledge = False
@@ -908,7 +968,10 @@ class Session:
             if not self.current(generation, uid, epoch):
                 self.metrics["dropped_stale_jobs"] += 1
                 return
-            pieces = spoken_pieces(_MEMORY_LABEL.sub("", reply or "")[:12000])
+            spoken = speakable(_MEMORY_LABEL.sub("", reply or ""))
+            if reply_override is None and not feature_context:
+                spoken = cap_spoken(spoken, SPOKEN_LIMITS[mode])
+            pieces = spoken_pieces(spoken[:12000])
             if not pieces:
                 self.decision("empty_response", uid)
             self.total = self.completed + len(pieces)
@@ -956,6 +1019,7 @@ class Session:
                     self.decision("playback_not_delivered", uid)
                     return
                 self.completed += 1
+                self.note_line(None, part)
                 if self.focus == uid:
                     self.focus_until = time.monotonic() + 90
                 self.decision("playback_completed", uid)

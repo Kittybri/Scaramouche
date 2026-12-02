@@ -125,6 +125,8 @@ own, each following piece synthesized while the previous one plays. Playback lev
 `VOICE_LOUDNESS_LUFS` (default -18; `off` disables it), and `VOICE_EMOTION_TAGS=off` turns off the Fish S2
 delivery cues and speed changes chosen from the voice state.
 Whisper is given the spoken language (`VOICE_STT_LANGUAGE`, default `en`; `auto` lets it detect the language).
+When Discord stops sending someone's audio altogether (its own voice detection has already waited), their sentence
+closes after 600ms (`VOICE_PACKET_GAP_MS`, 200 up to the trailing-silence value) instead of the full trailing wait.
 Silence/noise does not create an STT job. A wall-clock flush handles Discord ceasing
 to send silence packets. Different speakers have separate audio buffers. Overlap
 delays replies; a bounded same-user continuation can be joined after cues such as
@@ -140,12 +142,21 @@ bounded to 15 seconds; awaiting its result is bounded to 90 seconds. Shutdown
 cancels async wrappers; an already-running SDK thread may finish its own timeout.
 
 [Groq speech-to-text](https://console.groq.com/docs/speech-to-text) uses
-`whisper-large-v3-turbo`, WAV in memory, a 10-second HTTP deadline and no retry loop.
+`whisper-large-v3-turbo`, WAV in memory, a 10-second HTTP deadline and no retry loop, except that a rate-limited
+key (HTTP 429) hands the same request to the next configured Groq key (`GROQ_API_KEY_2`, `GROQ_API_KEY_3`), once each.
 This endpoint provides **final utterances, not streaming partials**. KEYWORD mode
 therefore waits for final STT and is slower than NATURAL mode. NATURAL does not
 wait for STT to stop output. Its configured 320ms threshold is a tuning value,
 **not a measured end-to-end latency guarantee**. Other STT providers can implement
 the `STTProvider` interface; current `supports_partials=False` is explicit.
+
+Each reply is generated as speech, not as a text message. The reply pipeline gets the length chosen for it (short or
+a few sentences, weighted by his mood, or up to about ten sentences when someone asks for a story, an explanation or
+lore), the last three minutes of the call labelled by speaker (at most 14 lines, his own included) in place of the
+text channel's history, and the voice rules last, right before the line he answers. It searches the web only when
+someone asks him to look something up. Before text-to-speech, links, mentions, markdown and emoji are removed and the
+reply is cut at the last whole sentence within 300 characters (short), 600 (a few sentences) or 1400 (a story);
+scripted lines and features are not cut.
 
 ## Cancellation, memory and safety
 
@@ -161,7 +172,9 @@ VAD events do not create grudges.
 
 Raw PCM/WAV/MP3 stays in bounded RAM buffers and is discarded after processing;
 there is no recording/debug archive. Only relevant handled transcripts enter the
-existing conversation/memory system. STT receives speech from humans in the active
+existing conversation/memory system. Lines said aloud in the call by enrolled participants are also kept in RAM for
+three minutes (at most 14 lines) as the call transcript, which goes with his next reply prompt in that call to the
+reply model, as a text channel's recent messages do; a person's lines are dropped when they leave the call. STT receives speech from humans in the active
 VC to decide whether it addresses the bot; this is not on-device transcription.
 Already-transmitted provider requests cannot be recalled after a session ends. User input
 already accepted for generation may finish existing memory updates, but unsaid

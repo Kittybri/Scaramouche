@@ -40,6 +40,8 @@ class ResponseRequest:
     channel_obj: Any = None
     is_dm: bool = False
     prior_last_active: float | None = None
+    # a live voice-call reply: {"length": "short" | "long" | "story", "transcript": what was said aloud lately}
+    voice_call: Any = None
 
 
 @dataclass(frozen=True)

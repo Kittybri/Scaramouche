@@ -30,6 +30,9 @@ class Limits:
     endpoint_ratio: float = 0.35
     # ...and only counts as speech if some 400 ms stretch of it is at least this dense; scattered noise frames are not.
     dense_ratio: float = 0.4
+    # Once Discord stops sending someone's audio at all, they have stopped talking (its own voice detection already
+    # waited): close the sentence after this gap instead of the full end_ms. It waited 900 ms before replying.
+    gap_ms: int = 600
 
     @classmethod
     def from_env(cls):
@@ -41,6 +44,7 @@ class Limits:
             max_seconds=float(os.getenv("VOICE_MAX_UTTERANCE_SECONDS", "12")),
             endpoint_ratio=float(os.getenv("VOICE_ENDPOINT_SPEECH_RATIO", "0.35")),
             dense_ratio=float(os.getenv("VOICE_MIN_SPEECH_DENSITY", "0.4")),
+            gap_ms=int(os.getenv("VOICE_PACKET_GAP_MS", "600")),
         )
 
     def __post_init__(self):
@@ -58,6 +62,8 @@ class Limits:
             raise ValueError("Invalid queue bounds")
         if not (0.05 <= self.endpoint_ratio <= 0.8 and 0.1 <= self.dense_ratio <= 1):
             raise ValueError("Invalid speech density bounds")
+        if not 200 <= self.gap_ms <= self.end_ms:
+            raise ValueError("Invalid packet gap")
 
 
 @dataclass
@@ -164,7 +170,7 @@ class Segmenter:
         return [
             u
             for uid, s in list(self.users.items())
-            if (now - s.last) * 1000 >= self.limits.end_ms
+            if (now - s.last) * 1000 >= self.limits.gap_ms
             for u in [self.finish(uid, now)]
             if u
         ]
@@ -233,12 +239,14 @@ class GroqSTT:
 
     supports_partials = False
 
-    def __init__(self, key):
+    def __init__(self, key, backup_keys=()):
         self.key = key
+        # The chat side already moves to the next configured Groq key on a rate limit; speech-to-text used only the
+        # first one, so a busy key left him deaf ("voice diagnostic stt_unavailable").
+        self.keys = [k for k in dict.fromkeys([key, *backup_keys]) if k]
+        self._current = 0
 
     async def transcribe(self, pcm):
-        import aiohttp
-
         if not self.key:
             raise RuntimeError("stt_not_configured")
         if not pcm or len(pcm) > 640000:
@@ -249,9 +257,26 @@ class GroqSTT:
             wav.setsampwidth(2)
             wav.setframerate(16000)
             wav.writeframes(pcm)
+        wav_bytes = buf.getvalue()
+        keys = self.keys or [self.key]
+        for attempt in range(len(keys)):
+            index = (self._current + attempt) % len(keys)
+            try:
+                text = await self._request(wav_bytes, keys[index])
+            except RuntimeError as exc:
+                if str(exc) == "stt_http_429" and attempt + 1 < len(keys):
+                    continue
+                raise
+            self._current = index
+            return text
+        raise RuntimeError("stt_http_429")
+
+    async def _request(self, wav_bytes, key):
+        import aiohttp
+
         form = aiohttp.FormData()
         form.add_field(
-            "file", buf.getvalue(), filename="utterance.wav", content_type="audio/wav"
+            "file", wav_bytes, filename="utterance.wav", content_type="audio/wav"
         )
         form.add_field("model", "whisper-large-v3-turbo")
         # verbose_json carries per-segment silence probabilities (see heard_text); temperature 0 avoids the
@@ -269,7 +294,7 @@ class GroqSTT:
             ) as client:
                 async with client.post(
                     "https://api.groq.com/openai/v1/audio/transcriptions",
-                    headers={"Authorization": "Bearer " + self.key},
+                    headers={"Authorization": "Bearer " + key},
                     data=form,
                 ) as response:
                     if response.status != 200:
@@ -285,6 +310,30 @@ class GroqSTT:
             raise RuntimeError("stt_timeout") from None
         except aiohttp.ClientError:
             raise RuntimeError("stt_network") from None
+
+
+_URLS = re.compile(r"https?://\S+|www\.\S+")
+_DISCORD_TOKENS = re.compile(r"<(?:@[!&]?|#)\d+>|<a?:\w+:\d+>")
+_MARKUP = re.compile(r"\*\*|__|~~|\|\||`+|^\s*#{1,6}\s+|^\s*[-*•]\s+|^\s*\d+[.)]\s+", re.M)
+_EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\u200d\ufe0f]+")
+
+
+def speakable(text):
+    """What text-to-speech should read: no links, Discord mentions or emoji codes, markdown, bullets or emoji."""
+    text = _DISCORD_TOKENS.sub("", _URLS.sub("", text or ""))
+    text = _EMOJI.sub("", _MARKUP.sub("", text)).replace("*", "")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def cap_spoken(text, limit):
+    """At most ``limit`` characters, ending at the last whole sentence that fits (or a word, if none does)."""
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text
+    ends = [m.end() for m in re.finditer(r"[.!?…](?=\s|$)", text) if m.end() <= limit]
+    if ends and ends[-1] >= limit * 0.3:
+        return text[: ends[-1]].strip()
+    return text[:limit].rsplit(" ", 1)[0].rstrip(",;:—-") + "."
 
 
 def chunks(text, size=320):

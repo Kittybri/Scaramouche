@@ -26,12 +26,15 @@ def _someone_speaking(session):
 
 class VoiceConversation:
     def __init__(
-        self, bot, mem, name, respond, tts, stt_key, owner_id=0, on_spoken=None, partner_id=0
+        self, bot, mem, name, respond, tts, stt_key, owner_id=0, on_spoken=None, partner_id=0,
+        stt_backup_keys=(),
     ):
         self.bot, self.mem, self.name = bot, mem, name
         self.respond, self.tts, self.stt_key = respond, tts, stt_key
         self.owner_id = owner_id
         self.partner_id = partner_id
+        # other configured Groq keys, tried when speech-to-text is rate limited on the first
+        self.stt_backup_keys = tuple(key for key in stt_backup_keys if key)
         self.on_spoken = on_spoken
         self.sessions = {}
         self.features = None
@@ -471,6 +474,17 @@ class VoiceConversation:
                         return ""
                     await self.mem.upsert_user(uid, str(member), member.display_name)
                     user = await self.mem.get_user(uid) or {}
+                    # The session marks a live voice reply (its length, and what was said aloud in the call): the
+                    # reply pipeline then answers as speech instead of as a text-chat message.
+                    voice_call = None
+                    marker = re.search(r"\s*VOICE_LENGTH:(short|long|story)", extra or "")
+                    if marker:
+                        block = re.search(r"CALL_TRANSCRIPT_BEGIN.*?CALL_TRANSCRIPT_END", extra, re.S)
+                        voice_call = {"length": marker.group(1), "transcript": block.group(0) if block else ""}
+                        extra = extra.replace(marker.group(0), "")
+                        if block:
+                            extra = extra.replace(block.group(0), "")
+                        extra = " ".join(extra.split())
                     return await self.respond(
                         uid,
                         channel.id,
@@ -483,6 +497,7 @@ class VoiceConversation:
                         channel_obj=channel,
                         is_dm=False,
                         defer_delivery=True,
+                        **({"voice_call": voice_call} if voice_call else {}),
                     )
 
                 async def synthesize(uid, text):
@@ -520,7 +535,7 @@ class VoiceConversation:
                     initiator=ctx.author.id,
                     name=self.name,
                     backend=backend,
-                    stt=GroqSTT(self.stt_key),
+                    stt=GroqSTT(self.stt_key, self.stt_backup_keys),
                     playback=Playback(vc),
                     respond=respond,
                     synthesize=synthesize,
@@ -529,6 +544,7 @@ class VoiceConversation:
                     on_spoken_leave=lambda uid: self.spoken_leave(ctx.guild.id, session, uid),
                     on_failed=lambda category: self.failed_leave(ctx.guild.id, session, category),
                     mood_of=mood_of,
+                    name_of=lambda uid: getattr(ctx.guild.get_member(uid), "display_name", ""),
                     limits=Limits.from_env(),
                 )
                 if getattr(getattr(getattr(ctx.author, "voice", None), "channel", None), "id", None) == channel.id:
