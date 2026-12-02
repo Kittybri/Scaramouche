@@ -340,7 +340,8 @@ def test_the_voice_rules_come_last_before_the_line_he_answers(runtime):
     runtime._assemble_response_prompt(context)
     lines = context.user_prompt.splitlines()
     assert lines[-1] == "Kit: lol what about food"
-    assert lines[-2].startswith("VOICE_CALL:") and "One or two short spoken sentences." in lines[-2]
+    assert lines[-2] == "Current message to answer:"
+    assert lines[-3].startswith("VOICE_CALL:") and "One or two short spoken sentences." in lines[-3]
     assert runtime._voice_length_hint(context.request) == "One or two short spoken sentences."
     text_context = make_context(runtime, message="lol what about food")
     runtime._assemble_response_prompt(text_context)

@@ -656,3 +656,39 @@ def test_structured_error_log_excludes_private_content_and_logs_unexpected_loudl
     assert extra["user_id"] == 7
     assert "content" not in extra
     assert "do-not-log" not in repr(extra)
+
+
+@pytest.mark.parametrize(("content", "roll", "model_result", "generated", "sent"), [
+    ("eating ramen", .099, "COMMENT: Ramen again?", True, True),
+    ("eating ramen", .10, "", False, False),
+    ("eating yo mom", .01, "SKIP", True, False),
+    ("eating ramen", .01, "Hmph.", True, False),
+    ("change my pizza profile picture", .01, "", False, False),
+    ("nice kite", .01, "", False, False),
+])
+@async_test
+async def test_contextual_food_comment(runtime, monkeypatch, content, roll, model_result, generated, sent):
+    message = fake_message(runtime, content=content)
+    interaction = classify(content, user_id=7, channel_id=20)
+    model = Mock(return_value=model_result)
+    monkeypatch.setattr(runtime, "_qai_blocking", model)
+    monkeypatch.setattr(runtime, "remember_output", Mock())
+    monkeypatch.setattr(runtime.random, "random", lambda: roll)
+    assert await runtime._maybe_food_comment(message, interaction, prepared(content=content)) is sent
+    assert model.called is generated
+    if generated:
+        assert model.call_args.args[0].endswith(content)
+        assert "joke or metaphor" in model.call_args.args[0]
+    assert message.channel.send.await_count == int(sent)
+    if sent:
+        assert message.channel.send.await_args.args == ("Ramen again?",)
+        assert interaction.selected_feature == "food"
+
+
+@async_test
+async def test_normal_reply_never_runs_additional_food_comment(runtime, monkeypatch):
+    food = AsyncMock()
+    monkeypatch.setattr(runtime, "_maybe_food_comment", food)
+    stages, _, _, _ = await run_coordinator(runtime, monkeypatch)
+    stages["deliver"].assert_awaited_once()
+    food.assert_not_awaited()

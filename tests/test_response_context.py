@@ -297,6 +297,29 @@ def test_provider_success_records_only_success_and_one_call(runtime, monkeypatch
     monitor.record_provider_failure.assert_not_called()
 
 
+def test_channel_closing_retries_the_latest_message(runtime, monkeypatch):
+    context = make_context(runtime, message="Pearl's kite flew over the wall")
+    prior = "I made the soup you asked for. Try not to waste it on another idle whim."
+    context.recent_replies = [prior]
+    context.repeat_patterns = runtime.build_pattern_scopes(
+        "scaramouche", channel_messages=[prior],
+    )
+    drafts = [
+        "That kite is quite a prize. Try not to waste it on another idle whim.",
+        "Tell Pearl to hold the string next time.",
+    ]
+    provider = Mock(side_effect=[NS(choices=[NS(message=NS(content=draft))]) for draft in drafts])
+    monkeypatch.setattr(runtime, "ai", NS(call_with_retry=provider))
+
+    result = run(runtime._generate_character_reply(context))
+
+    assert result.provider_attempts == 2
+    assert result.text == drafts[1]
+    retry = provider.call_args.kwargs["messages"][-1]["content"]
+    assert context.request.user_message in retry
+    assert "closing phrase" in retry
+
+
 def test_grounded_generation_removes_fabricated_citations(runtime, monkeypatch):
     context = make_context(runtime, message="latest API behavior")
     source = SourceEvidence(
@@ -555,3 +578,50 @@ def test_cancellation_propagates_from_response_stages(runtime, monkeypatch, stag
     )))
     with pytest.raises(asyncio.CancelledError):
         run(runtime._load_response_context(request, {}, interaction))
+
+
+@pytest.mark.parametrize(("is_dm", "expected_limit"), [(False, 6), (True, 24)])
+def test_group_history_budget_leaves_private_history_intact(runtime, monkeypatch, is_dm, expected_limit):
+    context = make_context(runtime)
+    request = replace(context.request, is_dm=is_dm)
+    history = AsyncMock(return_value=[])
+    monkeypatch.setattr(runtime, "CONFIG", replace(runtime.CONFIG, conversation_history_limit=24))
+    monkeypatch.setattr(runtime.mem, "get_history", history)
+    monkeypatch.setattr(runtime.WORLD, "response_context", AsyncMock(return_value=({}, "")))
+    monkeypatch.setattr(runtime, "_recent_reply_context", AsyncMock(return_value=([], runtime.PatternScopeSamples())))
+    monkeypatch.setattr(runtime.self_store, "context", AsyncMock(return_value=NS(prompt_fragment=lambda: "", dimensions={})))
+    monkeypatch.setattr(runtime, "_enrich_response_context", AsyncMock())
+    run(runtime._load_response_context(request, {}, context.interaction))
+    assert history.await_args.kwargs["limit"] == expected_limit
+
+
+def test_group_chat_moves_on_from_food_request(runtime, monkeypatch):
+    context = make_context(runtime)
+    context.history = [{"role": "user", "content": "I want food"}]
+    context.channel_prompt = "CHANNEL_CONTEXT:\nKittybri: I want food\nPearl: He's not your chef."
+    replies = {
+        "make me something": "Fine. A bowl of noodles.",
+        "pearl proceeds on smacking scaramouche's ass": "Keep your hands to yourself, Pearl.",
+        "eating yo mom": "Is that really your best insult?",
+    }
+
+    def fake_provider(*, messages, **kwargs):
+        # Answer the active user turn. Earlier requests must arrive as quoted
+        # background, not as another user asking the provider to cook.
+        system, current = messages
+        assert system["role"] == "system" and current["role"] == "user"
+        assert "Use one occasionally" in system["content"]
+        background, latest = current["content"].rsplit("\nCurrent message to answer:\n", 1)
+        assert background.index("Earlier exchanges") < background.index("CHANNEL_CONTEXT:")
+        assert "Pearl: He's not your chef." in background
+        assert "Kittybri: I want food" in background
+        answer = replies[latest.removeprefix("Kittybri: ")]
+        return NS(choices=[NS(message=NS(content=answer))])
+
+    monkeypatch.setattr(runtime.ai, "call_with_retry", fake_provider)
+    for message, expected in replies.items():
+        context.request = replace(context.request, display_name="Kittybri", user_message=message)
+        runtime._assemble_response_prompt(context)
+        assert run(runtime._generate_character_reply(context)).text == expected
+        context.history.extend([{"role": "user", "content": message}, {"role": "assistant", "content": expected}])
+        context.channel_prompt += f"\nKittybri: {message}\nScaramouche (you): {expected}"

@@ -134,6 +134,7 @@ class PatternScopeSamples:
     user: tuple[str, ...] = ()
     channel: tuple[str, ...] = ()
     global_character: tuple[str, ...] = ()
+    channel_endings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -409,6 +410,11 @@ def _opening_key(text: str, words: int = 4) -> str:
     return " ".join(normalized.split()[:words])
 
 
+def _closing_key(text: str) -> str:
+    words = _normalize(text).split()
+    return " ".join(words[-5:]) if len(words) >= 5 else ""
+
+
 def _phrase_counts(bot_name: str, recent_messages: list[str]) -> Counter[str]:
     counts: Counter[str] = Counter()
     for text in recent_messages:
@@ -489,6 +495,7 @@ def build_pattern_scopes(
         user or runtime.user,
         channel or runtime.channel,
         global_patterns or runtime.global_character,
+        channel_endings=tuple(_closing_key(text) for text in (channel_messages or [])[:6]),
     )
 
 
@@ -657,6 +664,13 @@ def analyze_repetition(
     normalized = _normalize(text)
     if not normalized or len(normalized) < 8:
         return RepetitionAnalysis(False, rhetorical_pattern(text))
+
+    if pattern_scopes and not (factual_mode or serious_mode):
+        closing = _closing_key(text)
+        if closing and closing in pattern_scopes.channel_endings:
+            return RepetitionAnalysis(
+                True, rhetorical_pattern(text), rejected_for_text_similarity=True,
+            )
 
     opening = _opening_key(text)
     for recent in recent_messages[:18]:
