@@ -625,3 +625,18 @@ def test_group_chat_moves_on_from_food_request(runtime, monkeypatch):
         assert run(runtime._generate_character_reply(context)).text == expected
         context.history.extend([{"role": "user", "content": message}, {"role": "assistant", "content": expected}])
         context.channel_prompt += f"\nKittybri: {message}\nScaramouche (you): {expected}"
+
+
+@pytest.mark.parametrize(("path", "short"), [("normal_response", True), ("session:duo", False)])
+def test_normal_group_replies_get_the_short_length(runtime, monkeypatch, path, short):
+    context = make_context(runtime)
+    request = replace(context.request, is_dm=False)
+    monkeypatch.setattr(runtime.mem, "get_history", AsyncMock(return_value=[]))
+    monkeypatch.setattr(runtime.WORLD, "response_context", AsyncMock(return_value=({}, "")))
+    monkeypatch.setattr(runtime, "_recent_reply_context", AsyncMock(return_value=([], runtime.PatternScopeSamples())))
+    monkeypatch.setattr(runtime.self_store, "context", AsyncMock(return_value=NS(prompt_fragment=lambda: "", dimensions={})))
+    monkeypatch.setattr(runtime, "_enrich_response_context", AsyncMock())
+    monkeypatch.setattr(runtime.random, "random", lambda: .99)   # the roll that gives "Longer, dramatic."
+    context.interaction.response_path = path
+    loaded = run(runtime._load_response_context(request, {}, context.interaction))
+    assert ("One or two short sentences" in loaded.derived.response_length_hint) is short

@@ -193,6 +193,20 @@ def select_response_length(serious: bool, depth: str, random_value: float) -> st
     return "Longer, dramatic."
 
 
+GROUP_CHAT_LENGTH = (
+    "One or two short sentences. Go longer only if the latest message asks "
+    "a genuine question that needs more detail or requests a story."
+)
+_VERY_SHORT_LENGTHS = ("2-5 words only.", "One sentence.")
+
+
+def select_group_chat_length(depth: str, random_value: float) -> str:
+    """Group banter stays short: the RP-depth roll when it is already very short (keeping the two-word replies and
+    rpdepth low), otherwise one or two sentences instead of a long, dramatic reply."""
+    rolled = select_response_length(False, depth, random_value)
+    return rolled if rolled in _VERY_SHORT_LENGTHS else GROUP_CHAT_LENGTH
+
+
 def resolve_time_context(
     user: dict | None,
     prior_last_active: float | None,
@@ -288,10 +302,9 @@ def derive_response_state(
         progression=progression,
         repeated_message_count=repeated_count,
         response_length_hint=(
-            "One or two short sentences. Go longer only if the latest message asks "
-            "a genuine question that needs more detail or requests a story."
-        ) if normal_chat and not is_dm and not serious else select_response_length(
-            serious, user.get("rp_depth", "medium"), random_value,
+            select_group_chat_length(user.get("rp_depth", "medium"), random_value)
+            if normal_chat and not is_dm and not serious
+            else select_response_length(serious, user.get("rp_depth", "medium"), random_value)
         ),
         time=resolve_time_context(user, prior_last_active),
         learning=learning,

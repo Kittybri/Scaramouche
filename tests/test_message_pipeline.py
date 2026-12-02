@@ -671,18 +671,62 @@ async def test_contextual_food_comment(runtime, monkeypatch, content, roll, mode
     message = fake_message(runtime, content=content)
     interaction = classify(content, user_id=7, channel_id=20)
     model = Mock(return_value=model_result)
+    cooldown = AsyncMock(return_value=True)
     monkeypatch.setattr(runtime, "_qai_blocking", model)
     monkeypatch.setattr(runtime, "remember_output", Mock())
+    monkeypatch.setattr(runtime.mem, "consume_phrase", cooldown)
     monkeypatch.setattr(runtime.random, "random", lambda: roll)
     assert await runtime._maybe_food_comment(message, interaction, prepared(content=content)) is sent
     assert model.called is generated
+    assert cooldown.await_count == int(sent)   # only a comment that is sent uses up the channel's turn
     if generated:
         assert model.call_args.args[0].endswith(content)
         assert "joke or metaphor" in model.call_args.args[0]
     assert message.channel.send.await_count == int(sent)
     if sent:
         assert message.channel.send.await_args.args == ("Ramen again?",)
+        allowed = message.channel.send.await_args.kwargs["allowed_mentions"]
+        assert allowed.to_dict() == runtime.discord.AllowedMentions.none().to_dict()   # pings nobody
         assert interaction.selected_feature == "food"
+
+
+@async_test
+async def test_food_comments_wait_their_turn_in_a_channel(runtime, monkeypatch):
+    message = fake_message(runtime, content="eating ramen")
+    interaction = classify("eating ramen", user_id=7, channel_id=20)
+    cooldown = AsyncMock(return_value=False)          # already commented here recently
+    monkeypatch.setattr(runtime, "_qai_blocking", Mock(return_value="COMMENT: Ramen again?"))
+    monkeypatch.setattr(runtime.mem, "consume_phrase", cooldown)
+    monkeypatch.setattr(runtime.random, "random", lambda: .01)
+    assert await runtime._maybe_food_comment(message, interaction, prepared(content="eating ramen")) is False
+    message.channel.send.assert_not_awaited()
+    assert cooldown.await_args.args == ("channel:20", "food_comment", runtime.FOOD_COMMENT_COOLDOWN_S)
+    assert interaction.selected_feature != "food"     # the turn is left free for a normal reaction
+
+
+@pytest.mark.parametrize("commented", [True, False])
+@async_test
+async def test_a_message_he_does_not_answer_may_get_a_food_comment_instead_of_a_reaction(
+    runtime, monkeypatch, commented,
+):
+    message = fake_message(runtime, content="eating ramen")
+    item = prepared(content="eating ramen")
+    interaction = classify("eating ramen", user_id=7, channel_id=20, guild_id=30, user={"proactive": True})
+    food, react, generate = AsyncMock(return_value=commented), AsyncMock(), AsyncMock()
+    monkeypatch.setattr(runtime, "_prepare_routed_message", AsyncMock(return_value=item))
+    monkeypatch.setattr(runtime, "_observe_prepared_message", AsyncMock())
+    for stage in ("_handle_pre_response_ownership", "_handle_media", "_handle_special_trigger",
+                  "_handle_tedtalk_followup"):
+        monkeypatch.setattr(runtime, stage, AsyncMock(return_value=False))
+    monkeypatch.setattr(runtime, "_generate_normal_reply", generate)
+    monkeypatch.setattr(runtime, "_maybe_food_comment", food)
+    monkeypatch.setattr(runtime, "maybe_react", react)
+    monkeypatch.setattr(runtime, "resp_prob", lambda *args, **kwargs: 0.0)   # he is not answering this one
+    monkeypatch.setattr(runtime.random, "random", lambda: 0.5)
+    await runtime._on_message_routed(message, interaction)
+    food.assert_awaited_once_with(message, interaction, item)
+    assert react.await_count == int(not commented)
+    generate.assert_not_awaited()
 
 
 @async_test

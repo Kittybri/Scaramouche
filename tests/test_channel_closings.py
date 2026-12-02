@@ -26,3 +26,9 @@ def test_common_short_ending_and_reused_words_in_middle_are_allowed():
         "I'd call that another idle whim, except your kite actually flies.",
     ]:
         assert not analyze_repetition(draft, [EARLIER], pattern_scopes=scopes).repetitive
+
+
+def test_factual_and_serious_replies_may_reuse_a_closing():
+    scopes = build_pattern_scopes("scaramouche", channel_messages=[EARLIER])
+    for mode in ({"factual_mode": True}, {"serious_mode": True}):
+        assert not analyze_repetition(DRAFT, [EARLIER], pattern_scopes=scopes, **mode).repetitive

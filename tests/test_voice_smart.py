@@ -343,6 +343,8 @@ def test_the_voice_rules_come_last_before_the_line_he_answers(runtime):
     assert lines[-2] == "Current message to answer:"
     assert lines[-3].startswith("VOICE_CALL:") and "One or two short spoken sentences." in lines[-3]
     assert runtime._voice_length_hint(context.request) == "One or two short spoken sentences."
+    assert "In this voice call, answer the current message. Use the call transcript" in context.system_prompt
     text_context = make_context(runtime, message="lol what about food")
     runtime._assemble_response_prompt(text_context)
     assert "VOICE_CALL:" not in text_context.user_prompt   # text chat unchanged
+    assert "In a group chat, answer the current message. Use the recent channel conversation" in text_context.system_prompt

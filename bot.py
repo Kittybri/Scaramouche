@@ -1908,8 +1908,12 @@ def _assemble_response_prompt(context):
         ),
     )
     if not request.is_dm:
+        where, recent = (
+            ("In this voice call", "the call transcript") if request.voice_call
+            else ("In a group chat", "the recent channel conversation")
+        )
         context.system_prompt += (
-            "\n\nIn a group chat, answer the current message. Use the recent channel conversation "
+            f"\n\n{where}, answer the current message. Use {recent} "
             "to understand who or what it refers to. Earlier exchanges with this speaker are background. "
             "Continue an earlier request only when the current message refers back to it. "
             "Usually leave names out. Use one occasionally when it clarifies who you mean."
@@ -4277,6 +4281,11 @@ async def _handle_special_trigger(message, interaction, prepared):
     return False
 
 
+# At most one unprompted food comment per channel in this window: a long food conversation is not an invitation
+# to keep cutting in ("he is making us suffer by describing food").
+FOOD_COMMENT_COOLDOWN_S = 30 * 60
+
+
 async def _maybe_food_comment(message, interaction, prepared):
     content = prepared.content
     if (not any(re.search(pattern, content, re.I) for pattern in FOOD_KW)
@@ -4296,7 +4305,9 @@ async def _maybe_food_comment(message, interaction, prepared):
         if prefix.strip().upper() != "COMMENT":
             return False
         line = strip_narration(text.strip(), keep_if_empty=False)
-        if not line or not interaction.select("food"):
+        if not line or not await mem.consume_phrase(
+            f"channel:{prepared.channel_id}", "food_comment", FOOD_COMMENT_COOLDOWN_S,
+        ) or not interaction.select("food"):
             return False
         await message.channel.send(line, allowed_mentions=discord.AllowedMentions.none())
         remember_output(BOT_NAME, line, user_id=prepared.user_id, channel_id=prepared.channel_id)
