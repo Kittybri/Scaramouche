@@ -260,3 +260,35 @@ def test_dropped_packets_are_counted_by_kind(monkeypatch):
     assert b.metrics["dave_unverified_drops"] == 3            # still dropped: unverified audio is not trusted
     assert b.metrics["dave_unverified_silence"] == 2 and b.metrics["dave_unverified_passthrough_voice"] == 1
     reader.packet_router.feed_rtp.assert_not_called()
+
+
+def test_speech_to_text_failures_are_counted_by_reason(monkeypatch):
+    class CM:
+        def __init__(self, value):
+            self.value = value
+
+        async def __aenter__(self):
+            return self.value
+
+        async def __aexit__(self, *args):
+            return False
+
+    response = NS(status=429, content=NS(read=AsyncMock(return_value=b"slow down")))
+    monkeypatch.setattr("aiohttp.ClientSession", lambda **kwargs: CM(NS(post=Mock(return_value=CM(response)))))
+    with pytest.raises(RuntimeError, match="^stt_http_429$"):          # rate limit, not just "failed"
+        asyncio.run(GroqSTT("key").transcribe(bytes(640)))
+
+    async def check():
+        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=[RuntimeError("stt_http_429"), ValueError("secret text")])))
+        s.active = True
+        worker = asyncio.create_task(s.transcribe_loop())
+        for _ in range(2):
+            now = time.monotonic()
+            s.enqueue(Utterance(1, b"pcm", now, now))
+            await asyncio.sleep(0.05)
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+        assert s.metrics["stt_http_429"] == 1 and s.metrics["stt_valueerror"] == 1
+        assert not any("secret" in key for key in s.metrics)
+
+    asyncio.run(check())

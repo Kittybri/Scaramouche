@@ -532,8 +532,14 @@ class Session:
                 text = await asyncio.wait_for(self.stt.transcribe(utterance.pcm), 12)
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as exc:
                 self.decision("transcription_failed", uid)
+                # Counted by reason for !voice diagnostics (stt_http_429, stt_http_401, stt_timeout, stt_network...);
+                # every failure used to look the same. Fixed category names only, never exception text.
+                reason = str(exc)
+                if not re.fullmatch(r"stt_[a-z0-9_]{1,40}", reason):
+                    reason = "stt_" + re.sub(r"[^a-z0-9]+", "_", type(exc).__name__.lower())[:30]
+                self.metrics[reason] += 1
                 await self.failure("stt_unavailable")
                 # Failing for over a minute, five times or more (no key, quota used up, provider down): he cannot
                 # hear, so he leaves. A burst of rate-limit errors that clears within the minute is not a reason.

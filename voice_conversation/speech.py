@@ -273,7 +273,8 @@ class GroqSTT:
                     data=form,
                 ) as response:
                     if response.status != 200:
-                        raise RuntimeError("stt_http_failure")
+                        # the status says why: 429 rate limit or quota, 401/403 key, 5xx Groq itself
+                        raise RuntimeError(f"stt_http_{int(response.status)}")
                     raw = await response.content.read(65537)
                     if len(raw) > 65536:
                         raise RuntimeError("stt_response_too_large")
@@ -282,6 +283,8 @@ class GroqSTT:
                     return heard_text(json.loads(raw))
         except asyncio.TimeoutError:
             raise RuntimeError("stt_timeout") from None
+        except aiohttp.ClientError:
+            raise RuntimeError("stt_network") from None
 
 
 def chunks(text, size=320):
