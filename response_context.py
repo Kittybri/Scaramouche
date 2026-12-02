@@ -248,6 +248,7 @@ def derive_response_state(
     history: list[dict[str, str]],
     prior_last_active: float | None,
     random_value: float,
+    normal_chat: bool = False,
 ) -> DerivedResponseState:
     """Calculate all deterministic prompt and learning features exactly once."""
     user = user or {}
@@ -284,7 +285,10 @@ def derive_response_state(
         emotional_arc=emotional_arc,
         progression=progression,
         repeated_message_count=repeated_count,
-        response_length_hint=select_response_length(
+        response_length_hint=(
+            "One or two short sentences. Go longer only if the latest message asks "
+            "a genuine question that needs more detail or requests a story."
+        ) if normal_chat and not is_dm and not serious else select_response_length(
             serious, user.get("rp_depth", "medium"), random_value,
         ),
         time=resolve_time_context(user, prior_last_active),

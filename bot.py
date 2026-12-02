@@ -283,7 +283,6 @@ STATUSES = [
 ]
 TRUST_REVEALS = ["...There are things about Ei I have never said aloud. I won't start now. But I think about them.","I was made to be loved. Then discarded. I don't say that for sympathy.","Dottore once told me that purpose is just a chain with a prettier name. I hated that he was right.","I had a name before Scaramouche. I don't use it anymore.","Sometimes I wonder what I would have been if Ei had kept me. Then I remember what she is.","The Tsaritsa doesn't care about any of us. I find that oddly comforting."]
 CONVERSATION_STARTERS = ["...What do you actually want. Not right now. In general.","Tell me something you've never told anyone. I won't do anything useful with it.","What was the last thing that genuinely surprised you.","What do you think about late at night when you can't sleep.","Tell me something true.","What would you do if no one was watching.","...Do you think people change, or do they just get better at hiding.","Is there something you want that you haven't said out loud yet."]
-UNSOLICITED_FOOD  = ["What are you eating. Not that I asked. Tell me anyway.","Hmph. You should eat something real instead of whatever that is.","...When did you last eat a proper meal. I'm asking for no reason."]
 UNSOLICITED_SLEEP = ["You're not sleeping enough. It shows in how you type.","Tch. Sleep. Now. I won't say it again.","...Go to sleep. I don't want to talk to you when you're like this."]
 UNSOLICITED_PLANS = ["Whatever you're planning — don't. Or do. I'm not your guardian.","Hmph. You're going to do something pointless, aren't you.","...Tell me what you're actually planning. The real version."]
 
@@ -1636,7 +1635,7 @@ async def _load_response_context(request, user, interaction):
     )
     history = await mem.get_history(
         request.user_id, request.channel_id,
-        limit=CONFIG.conversation_history_limit,
+        limit=CONFIG.conversation_history_limit if request.is_dm else min(6, CONFIG.conversation_history_limit),
         max_chars_per_message=CONFIG.history_message_chars,
         max_total_chars=CONFIG.history_total_chars,
     )
@@ -1661,6 +1660,7 @@ async def _load_response_context(request, user, interaction):
         is_dm=request.is_dm, serious=interaction.serious, user=user, raw=raw,
         history=history, prior_last_active=request.prior_last_active,
         random_value=random.random(),
+        normal_chat=interaction.response_path == "normal_response",
     )
     if derived.time.used_fallback:
         logger.warning("invalid user timezone; using local time", extra={
@@ -1869,6 +1869,12 @@ async def _enrich_response_context(context, world_context):
 def _assemble_response_prompt(context):
     request = context.request
     sections = ["[" + "|".join(context.fragments.ordered()) + "]"]
+    if not request.is_dm and context.history:
+        exchanges = [
+            f"{'Scaramouche (you)' if turn['role'] == 'assistant' else request.display_name}: {turn['content']}"
+            for turn in context.history
+        ]
+        sections.append("Earlier exchanges with this speaker (background):\n" + "\n".join(exchanges))
     sections.extend(filter(None, [
         context.partner_prompt,
         context.duo_prompt,
@@ -1881,6 +1887,8 @@ def _assemble_response_prompt(context):
         context.interaction, context.user, context.self_dimensions,
         resolved=context.resolved,
     ))
+    if not request.is_dm:
+        sections.append("Current message to answer:")
     sections.append(f"{request.display_name}: {request.user_message}")
     base_context = "\n".join(sections)
     repeat_guard = build_prompt_guard(
@@ -1898,6 +1906,13 @@ def _assemble_response_prompt(context):
             request.channel_obj, is_dm=request.is_dm,
         ),
     )
+    if not request.is_dm:
+        context.system_prompt += (
+            "\n\nIn a group chat, answer the current message. Use the recent channel conversation "
+            "to understand who or what it refers to. Earlier exchanges with this speaker are background. "
+            "Continue an earlier request only when the current message refers back to it. "
+            "Usually leave names out. Use one occasionally when it clarifies who you mean."
+        )
     if context.grounding_bundle is not None:
         context.system_prompt += (
             "\n\n## Web Evidence Safety\n"
@@ -1933,7 +1948,7 @@ async def _generate_character_reply(context):
         attempts = attempt + 1
         messages = (
             [{"role": "system", "content": context.system_prompt}]
-            + context.history
+            + (context.history if context.request.is_dm else [])
             + [{"role": "user", "content": retry_context}]
         )
 
@@ -1984,7 +1999,7 @@ async def _generate_character_reply(context):
         retry_context = (
             context.user_prompt
             + f"\n\nRETRY: The last draft repeated {pattern_hint}. "
-            + "Use a different conversational strategy, opening, and sentence rhythm."
+            + "Answer the latest message with a fresh opening, sentence rhythm and closing phrase."
         )
     fallback_used = not bool(reply)
     if fallback_used:
@@ -4185,12 +4200,6 @@ async def _handle_special_trigger(message, interaction, prepared):
             )
             await message.reply(strip_narration(line))
             return True
-        if (any(re.search(pattern, lowered) for pattern in FOOD_KW)
-                and random.random() < .35 and interaction.select("food")):
-            await message.channel.send(await _pick_fresh_pool_line(
-                UNSOLICITED_FOOD, channel_id=message.channel.id, user_id=prepared.user_id,
-            ))
-            return True
         if (any(re.search(pattern, lowered) for pattern in SLEEP_KW)
                 and random.random() < .35 and interaction.select("sleep")):
             await message.channel.send(await _pick_fresh_pool_line(
@@ -4221,6 +4230,37 @@ async def _handle_special_trigger(message, interaction, prepared):
         _pipeline_error("special_trigger", exc, message, interaction)
         return interaction.outcome != Outcome.CONTINUE
     return False
+
+
+async def _maybe_food_comment(message, interaction, prepared):
+    content = prepared.content
+    if (not any(re.search(pattern, content, re.I) for pattern in FOOD_KW)
+            or _PROFILE_TALK.search(content)  # A separate listener handles profile-picture roasts.
+            or not interaction.allows("food", preemptive=True)
+            or random.random() >= .10):
+        return False
+    prompt = (
+        "Read the latest group chat message below. If it is genuinely about food or a meal, "
+        "write COMMENT: followed by one short sentence as Scaramouche reacting to the specific "
+        "thing they said. If the wording is a joke or metaphor about something else, or you're "
+        "unsure, write only SKIP.\nLatest message: " + content
+    )
+    try:
+        result = await asyncio.to_thread(_qai_blocking, prompt, 90)
+        prefix, _, text = result.partition(":")
+        if prefix.strip().upper() != "COMMENT":
+            return False
+        line = strip_narration(text.strip(), keep_if_empty=False)
+        if not line or not interaction.select("food"):
+            return False
+        await message.channel.send(line, allowed_mentions=discord.AllowedMentions.none())
+        remember_output(BOT_NAME, line, user_id=prepared.user_id, channel_id=prepared.channel_id)
+        return True
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        _pipeline_error("food_comment", exc, message, interaction)
+        return interaction.outcome != Outcome.CONTINUE
 
 
 async def _handle_tedtalk_followup(message, interaction, prepared):
@@ -4654,7 +4694,8 @@ async def _on_message_routed(message, interaction):
         "is_reply": is_reply,
     })
     if random.random() > probability:
-        await maybe_react(message, prepared.romance, interaction)
+        if not await _maybe_food_comment(message, interaction, prepared):
+            await maybe_react(message, prepared.romance, interaction)
         return
     if await _handle_optional_character_behavior(message, interaction, prepared):
         return
