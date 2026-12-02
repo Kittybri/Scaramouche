@@ -26,8 +26,23 @@ VOICE_HELP = (
     "Existing `!voice start`, `!voice stop` and `!voice diagnostics` still work."
 )
 
-def join_intent(text, name):
-    """Require a short direct request naming exactly this character."""
+def mentions_as_names(message, text, name, partner_id=0):
+    """A Discord mention of either bot arrives as <@id>, not as a name: count it as saying that bot's name, so
+    "@Scaramouche join voice channel" is a join request like "Scaramouche, join voice channel"."""
+    me = getattr(getattr(getattr(message, "guild", None), "me", None), "id", None)
+    partner = "wanderer" if name.lower() == "scaramouche" else "scaramouche"
+    for user in getattr(message, "mentions", None) or ():
+        uid = getattr(user, "id", None)
+        said = name if uid and uid == me else partner if uid and uid == partner_id else None
+        if said:
+            text = re.sub(r"<@!?" + str(uid) + r">", said, text or "")
+    return text
+
+
+def join_intent(text, name, in_voice=False):
+    """Require a short direct request naming exactly this character.
+
+    in_voice: the person asking is in a voice channel, so "join (the) channel/call" can only mean theirs."""
     text = (text or "").lower().replace("’", "'").strip()
     if len(text) > 180 or len(text.split()) > 24 or text.startswith("!"):
         return False
@@ -41,6 +56,7 @@ def join_intent(text, name):
     return bool(
         re.search(r"\b(?:join|hop|come|connect|enter|get into|start)\b.{0,65}\b(?:voice|vc)\b", text)
         or re.search(r"\b(?:voice|vc)\b.{0,15}\b(?:channel|chat|cahat|call)\b", text)
+        or in_voice and re.search(r"\b(?:join|hop in|hop on|connect to)\b.{0,12}\b(?:channel|call)\b", text)
     )
 
 
@@ -128,10 +144,12 @@ class VoiceCommands:
                 return False
         if credential_disclosure(text) or classify_safety(text).protective:
             return False
+        text = mentions_as_names(message, text, self.service.name, getattr(self.service, "partner_id", 0))
+        in_voice = getattr(getattr(message.author, "voice", None), "channel", None) is not None
         partner = "wanderer" if self.service.name.lower() == "scaramouche" else "scaramouche"
-        if join_intent(text, partner):
+        if join_intent(text, partner, in_voice):
             return True  # Addressed to the other bot; do not answer it here.
-        if not join_intent(text, self.service.name):
+        if not join_intent(text, self.service.name, in_voice):
             return False
         existing = self.service.sessions.get(message.guild.id)
         await self.service.command(ctx, "join")
@@ -149,7 +167,7 @@ class VoiceCommands:
         """A participant can ask the named bot, or both bots, to leave in text."""
         if not message.guild or message.author.bot:
             return False
-        text = message.content or ""
+        text = mentions_as_names(message, message.content or "", self.service.name, getattr(self.service, "partner_id", 0))
         partner = "wanderer" if self.service.name.lower() == "scaramouche" else "scaramouche"
         if not leave_intent(text, self.service.name):
             return leave_intent(text, partner)  # Partner-only request: stay silent.
