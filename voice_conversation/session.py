@@ -61,54 +61,81 @@ STORY_LENGTH = (
 )
 # The most he says in one reply, whatever the model writes: cut at the last whole sentence that fits.
 SPOKEN_LIMITS = {"short": 300, "long": 600, "story": 1400}
-# Asking for a story or an explanation unlocks the longest tier: "tell me a story", "tell us about the Fatui",
-# "can you explain...", "walk us through it", "what's the lore". A topic word alone ("I love lore") does not, nor a
-# refusal ("don't explain", "I don't want a story"), nor a saying ("tell me about it", "long story short").
+# Asking him for a story or an explanation unlocks the longest tier: "tell me a story", "read us a story", "tell us
+# about the Fatui", "can you explain...", "explain why you left", "walk us through it", "what's the lore". It must be
+# put to him: a topic word ("I love lore"), a report ("she told me the news in detail"), an offer ("I can explain
+# why"), a refusal ("don't explain") or a saying ("tell me about it", "long story short") does not count.
 _LENGTH_REQUEST = re.compile(
-    r"\btell\s+(?:me\s+|us\s+)?(?:a|another|the|your|some|that|this)\s+(?:[\w'-]+\s+){0,2}?stor(?:y|ies)\b"
-    r"|\btell\s+(?:me|us)\s+(?:a\s+)?stor(?:y|ies)\b"
+    r"\b(?:tell|read)\s+(?:me|us)\s+(?:(?:a|another|the|your|some|that|this)\s+)?(?:[\w'-]+\s+){0,2}?stor(?:y|ies)\b"
+    r"|(?:^|[,.;!?]\s*|\bplease\s+|\bnow\s+|\bso\s+)(?:tell|read)\s+(?:a|another|the|your|some)\s+"
+    r"(?:[\w'-]+\s+){0,2}?stor(?:y|ies)\b"
     r"|\bstory\s*time\b"
     r"|\btell\s+(?:me|us)\s+(?:about\s+(?!it\b)|everything\b)"
+    r"|\btell\s+(?:me|us)\b[^.?!]{0,30}\bin\s+(?:more\s+|great\s+|full\s+)?detail\b"
     r"|\b(?:can|could|would|will)\s+you\s+(?:please\s+)?(?:explain|describe)\b"
     r"|(?:^|[,.;!?]\s*|\bplease\s+|\bnow\s+|\bso\s+)(?:explain|describe)\b"
-    r"|(?<!let me )(?<!i'll )(?<!i will )\bexplain\s+(?:it|that|this|why|how|what|who|yourself|to\s+(?:me|us))\b"
     r"|\bwalk\s+(?:me|us)\s+through\b"
-    r"|\bin\s+(?:more\s+|great\s+|full\s+)?detail\b"
     r"|\b(?:what(?:'s|\s+is)|tell\s+(?:me|us))\s+(?:the|your)\s+lore\b",
     re.I,
 )
-_REFUSAL = re.compile(r"\b(?:don'?t|do\s+not|doesn'?t|no|never|not|stop|without)\b", re.I)
+_REFUSAL = re.compile(r"\b(?:don't|dont|do\s+not|doesn't|no|never|not|stop|without)\b", re.I)
+
+
+def _plain_apostrophes(text):
+    return (text or "").replace("’", "'").replace("‘", "'")
 
 
 def asks_for_length(text):
-    """Whether they asked for a story or an explanation, and did not refuse one in the same breath."""
-    text = text or ""
+    """Whether they asked him for a story or an explanation, and did not refuse one in the same breath."""
+    text = _plain_apostrophes(text)
     for match in _LENGTH_REQUEST.finditer(text):
         if not _REFUSAL.search(re.split(r"[,.;!?]", text[: match.start()])[-1]):
             return True
     return False
 
 
-# A line that stops where a sentence cannot end ("the answer was", "and", "um") or trails off ("...", a dash or
-# comma): the speaker is most likely still going. With a full stop, only words that never end a sentence count.
-_UNFINISHED_BARE = re.compile(
-    r"(?:\b(?:the|a|an|to|of|for|with|from|into|about|and|or|but|so|because|if|that|than|then|maybe|like|is|was|"
-    r"are|were|am|be|been|my|your|his|her|their|our|its|in|on|at|by|um+|uh+|er+|erm)|,|\.\.\.|…|-|—)\s*$",
+# A line that stops where a sentence cannot end or trails off: the speaker is most likely still going ("I thought the
+# answer was", "I was going to say", "and then the", "um", "...", a comma). Finished answers ("I think so", "Yes, I
+# am", "I already told her.") are not held up.
+_TRAILS_OFF = re.compile(r"(?:,|\.\.\.|…|-|—)\s*$")
+_NEVER_ENDS = re.compile(r"\b(?:the|a|an|and|or|but|because|if|than|my|your|our|their|um+|uh+|er+|erm)\.?\s*$", re.I)
+_ENDS_BARE = re.compile(r"\b(?:to|of|for|with|from|into|about|in|on|at|by|like|whether|until|unless)\s*$", re.I)
+_UNFINISHED_PHRASE = re.compile(
+    r"(?:\b(?:the|my|your|his|her|our|their|this|that)\s+[\w'-]+\s+(?:is|was|are|were)"
+    r"|\b(?:going|want|wanted|trying|meant|have|had|need|needed|gonna)\s+(?:to\s+)?(?:say|ask|tell\s+you)"
+    r"|\band\s+(?:then|so)|\bI\s+(?:thought|think|mean|guess)\s+that)\.?\s*$",
     re.I,
-)
-_UNFINISHED_STOPPED = re.compile(
-    r"\b(?:the|a|an|and|or|but|because|if|my|your|his|her|their|our|um+|uh+|er+|erm)\.\s*$", re.I,
 )
 # How long after someone stopped an unfinished line waits for them to go on: the same window in which their next
 # words are joined to it.
 CONTINUATION_WINDOW_S = 2.0
+# The words the listener has always taken as "more is coming" (maybe, because, and, but, so, ...): their short wait
+# stays, so an urgent second half ("Scaramouche, maybe... this is serious, I need help") reaches the router with
+# the first. "I think so" waits this long at most, not the unfinished-sentence window.
+_CONTINUATION_CUE = re.compile(r"(?:\b(?:maybe|because|and|but|so)|\.\.\.)\s*$", re.I)
+CUE_WAIT_S = 0.45
 # How long lines said aloud stay in the call transcript (and in memory).
 CALL_WINDOW_S = 180
+# Never cut short: distress, or a plain request for urgent help. Narrower than personality.urgent(), which also
+# counts "Are you serious?" or "It's not an emergency" (to stop banter) and let ordinary replies run on.
+_ASKS_FOR_HELP = re.compile(
+    r"\b(?:i|we)\s+(?:really\s+|actually\s+|seriously\s+)?need\s+(?:your\s+|some\s+)?help\b"
+    r"|\b(?:this\s+is|it's|we\s+have|there's)\s+an?\s+emergency\b"
+    r"|\bcall\s+(?:911|999|112|an\s+ambulance|the\s+police)\b",
+    re.I,
+)
 
 
 def unfinished_sentence(text):
-    text = (text or "").strip()
-    return bool(_UNFINISHED_BARE.search(text) or _UNFINISHED_STOPPED.search(text))
+    text = _plain_apostrophes(text).strip()
+    return any(rule.search(text) for rule in (_TRAILS_OFF, _NEVER_ENDS, _ENDS_BARE, _UNFINISHED_PHRASE))
+
+
+def needs_full_answer(text):
+    from awareness_features import classify_safety
+
+    text = _plain_apostrophes(text)
+    return classify_safety(text).protective or bool(_ASKS_FOR_HELP.search(text))
 
 
 def short_reply_odds(mood) -> float:
@@ -431,6 +458,15 @@ class Session:
             self.prune_call_log()
             self.call_log.append((time.monotonic(), uid, text))
 
+    def queued_from(self, uid):
+        """Whether a turn from this speaker is waiting to be transcribed (the queue keeps its order)."""
+        jobs = []
+        while not self.jobs.empty():
+            jobs.append(self.jobs.get_nowait())
+        for job in jobs:
+            self.jobs.put_nowait(job)
+        return any(job.user_id == uid for job in jobs)
+
     def prune_call_log(self):
         """Forget lines older than the transcript window: three minutes is how long they are kept, not only shown."""
         now = time.monotonic()
@@ -713,7 +749,8 @@ class Session:
                 elif self.busy():
                     self.decision("interrupt_keyword_missed", uid)
             unfinished = unfinished_sentence(text)
-            continuing = unfinished or uid in self.segmenter.speaking()
+            cue = bool(_CONTINUATION_CUE.search(text))
+            continuing = unfinished or cue or uid in self.segmenter.speaking()
             # Wait through overlapping humans/continuation pauses before replying.
             while self.active and self.segmenter.speaking():
                 await asyncio.sleep(0.05)
@@ -723,13 +760,18 @@ class Session:
                 self.metrics["dropped_stale_jobs"] += 1
                 self.decision("discarded_after_speech_wait", uid)
                 continue
-            if unfinished:
+            if unfinished or cue:
                 # "I thought the answer was..." and a pause: a sentence closes 600 ms after Discord stops sending,
                 # so a thinking pause can split one. Give the same speaker a moment to go on before answering half
-                # a sentence; their next words are joined below.
-                self.metrics["unfinished_waits"] += 1
-                deadline = utterance.ended + CONTINUATION_WINDOW_S
-                while self.active and self.jobs.empty() and time.monotonic() < deadline:
+                # a sentence; their next words are joined below. A cue word alone gets its old short wait.
+                if unfinished:
+                    self.metrics["unfinished_waits"] += 1
+                    deadline = utterance.ended + CONTINUATION_WINDOW_S
+                else:
+                    deadline = time.monotonic() + CUE_WAIT_S
+                # Only this speaker's next words end the wait: someone else talking in the pause is not the rest
+                # of the sentence (their turn stays queued).
+                while self.active and not self.queued_from(uid) and time.monotonic() < deadline:
                     if uid in self.segmenter.speaking():
                         while (
                             self.active
@@ -949,7 +991,7 @@ class Session:
             and not feature_kind
             and not (feature_context or "").startswith("STRUCTURED VOICE DUO:")
         )
-        shaped = ordinary and "URGENT:" not in (feature_context or "") and not urgent(text or "")
+        shaped = ordinary and not needs_full_answer(text)
         mode = "long"
         if shaped:
             if asks_for_length(text):

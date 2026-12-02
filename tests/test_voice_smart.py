@@ -90,7 +90,7 @@ def test_when_every_key_is_rate_limited_the_reason_is_kept(monkeypatch):
 
 # ── speech: readable aloud, and never a monologue ─────────────────────────────
 def test_what_he_says_reads_well_aloud():
-    raw = "**Fine.** Look at https://example.com/x <@123> 😤 then *this* <:smug:42>\n- one\n2. two"
+    raw = "**Fine.** Look at https://example.com/x <@123> 😤 then *this* <:smug:42>\n- one\n- two"
     assert speakable(raw) == "Fine. Look at then this one two"
     assert speakable("Plain words, kept as they are.") == "Plain words, kept as they are."
     assert speakable("100. That is the answer.") == "100. That is the answer."      # not a list
@@ -99,6 +99,9 @@ def test_what_he_says_reads_well_aloud():
     assert speakable("2 * 3 = 6") == "2 times 3 = 6"
     assert speakable("Read [the guide](https://example.com/guide) today.") == "Read the guide today."
     assert speakable("See https://example.com/x. Then go.") == "See. Then go."
+    assert speakable("Read [the article](https://en.wikipedia.org/wiki/Foo_(bar)) now.") == "Read the article now."
+    assert speakable("42. That is my answer.\n- one\n- two") == "42. That is my answer. one two"   # bullets below
+    assert speakable("1. first\n\n2. second") == "first second"                                     # still a list
 
 
 def test_a_long_reply_is_cut_at_a_sentence_end():
@@ -116,6 +119,14 @@ def test_the_cut_respects_titles_and_quotes():
     assert cap_spoken(mr, 70) == "I spoke with Mr. Smith about the matter."
     only_title = "Yesterday afternoon I finally spoke with Mr. Smith about the whole matter at length, and he agreed."
     assert cap_spoken(only_title, 70) == "Yesterday afternoon I finally spoke with Mr. Smith about the whole."
+    assert cap_spoken(only_title, 47) == "Yesterday afternoon I finally spoke with."    # never ends on "Mr."
+
+
+def test_the_cut_prefers_a_whole_sentence_or_clause():
+    run_on = "Wait. " + "and then it went on and on without stopping " * 10
+    assert cap_spoken(run_on, 300) == "Wait."                         # a short whole sentence over a cut mid-thought
+    clauses = "Hmph. Fine, I'll tell you about the Fatui since you insist, they serve the Tsaritsa and " + "more " * 40
+    assert cap_spoken(clauses, 120) == "Hmph. Fine, I'll tell you about the Fatui since you insist."
     quoted = "He said \u201cStop.\u201d Then he walked away from the whole affair without another word."
     assert cap_spoken(quoted, 30) == "He said \u201cStop.\u201d"
 
@@ -232,33 +243,33 @@ def test_heard_lines_go_into_the_transcript():
 
 
 # ── listening: half a sentence waits for the rest ─────────────────────────────
-def _listen(monkeypatch, heard, follow_after=None, window=None):
-    """Kit (uid 1) says the lines in ``heard``; the second arrives ``follow_after`` seconds later. Returns what he
-    answered and the session."""
+def _talk(monkeypatch, events, window=None):
+    """People speak into the call: ``events`` are (seconds from now, uid, words). Returns the (uid, text) turns he
+    answered, and the session."""
     from voice_conversation.speech import Utterance
 
     async def run():
-        lines = iter(heard)
         answered = []
 
         async def respond(uid, text, context):
-            answered.append(text)
+            answered.append((uid, text))
             return "Hmph."
 
         if window is not None:
             monkeypatch.setattr(session_module, "CONTINUATION_WINDOW_S", window)
-        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: next(lines))), respond=respond)
+        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode())), respond=respond)
         s.active = True
         worker = asyncio.create_task(s.transcribe_loop())
-        now = time.monotonic()
-        s.enqueue(Utterance(1, b"pcm", now - 1.0, now))
-        if follow_after is not None:
-            await asyncio.sleep(follow_after)
-            s.enqueue(Utterance(1, b"pcm", now + follow_after, now + follow_after + 0.2))
-        for _ in range(80):
+        begin = time.monotonic()
+        for at, uid, words in events:
+            await asyncio.sleep(max(0, begin + at - time.monotonic()))
+            now = time.monotonic()
+            s.enqueue(Utterance(uid, words.encode(), now - 0.3, now))
+        for _ in range(100):
             if answered:
                 break
             await asyncio.sleep(0.05)
+        await asyncio.sleep(0.3)  # let anything still queued be heard
         worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
         if s.response_task:
@@ -268,24 +279,60 @@ def _listen(monkeypatch, heard, follow_after=None, window=None):
     return asyncio.run(run())
 
 
+FRAGMENT = "Scaramouche, I thought the answer was"
+
+
 def test_an_unfinished_sentence_waits_for_the_rest(monkeypatch):
-    answered, s = _listen(monkeypatch, ["Scaramouche, I thought the answer was", "forty."], follow_after=0.4)
-    assert answered == ["Scaramouche, I thought the answer was forty."]
+    answered, s = _talk(monkeypatch, [(0, 1, FRAGMENT), (0.4, 1, "forty.")])
+    assert answered == [(1, FRAGMENT + " forty.")]
     assert s.metrics["unfinished_waits"] == 1
     # the transcript holds the finished line once, not its first half
-    assert [text for _, uid, text in s.call_log if uid == 1] == ["Scaramouche, I thought the answer was forty."]
+    assert [text for _, uid, text in s.call_log if uid == 1] == [FRAGMENT + " forty."]
+
+
+def test_a_longer_thinking_pause_is_still_one_sentence(monkeypatch):
+    answered, _ = _talk(monkeypatch, [(0, 1, FRAGMENT), (1.2, 1, "forty.")])
+    assert answered == [(1, FRAGMENT + " forty.")]
+
+
+def test_someone_else_talking_in_the_pause_does_not_split_a_sentence(monkeypatch):
+    answered, s = _talk(monkeypatch, [(0, 1, FRAGMENT), (0.15, 2, "no way"), (0.31, 1, "forty.")])
+    assert answered == [(1, FRAGMENT + " forty.")]                    # one answer, to the whole sentence
+    assert "Pearl: no way" in s.call_transcript()                       # Pearl was still heard
 
 
 def test_half_a_sentence_is_still_answered_if_nothing_follows(monkeypatch):
-    answered, s = _listen(monkeypatch, ["Scaramouche, I thought the answer was"], window=0.3)
-    assert answered == ["Scaramouche, I thought the answer was"]
+    answered, s = _talk(monkeypatch, [(0, 1, FRAGMENT)], window=0.3)
+    assert answered == [(1, FRAGMENT)]
     assert s.metrics["unfinished_waits"] == 1
 
 
-def test_a_finished_sentence_does_not_wait(monkeypatch):
-    answered, s = _listen(monkeypatch, ["Scaramouche, what is the answer?"])
-    assert answered == ["Scaramouche, what is the answer?"]
+def test_a_cue_word_still_joins_what_follows_but_only_waits_briefly(monkeypatch):
+    # "maybe", "so", "and"... always meant "more is coming": an urgent second half must not be answered on its own
+    answered, _ = _talk(monkeypatch, [(0, 1, "Scaramouche, maybe"), (0.2, 1, "this is serious, I need help")])
+    assert answered == [(1, "Scaramouche, maybe this is serious, I need help")]
+    # ...but a finished "I think so" is held for the short cue wait, not the unfinished-sentence window
+    started = time.monotonic()
+    answered, s = _talk(monkeypatch, [(0, 1, "Scaramouche, I think so")])
+    assert answered == [(1, "Scaramouche, I think so")]
     assert s.metrics["unfinished_waits"] == 0
+    assert time.monotonic() - started < 0.45 + 1.0 + 0.3   # cue wait, generous slack, and _talk's own 0.3 s
+
+
+def test_a_finished_sentence_does_not_wait(monkeypatch):
+    answered, s = _talk(monkeypatch, [(0, 1, "Scaramouche, what is the answer?")])
+    assert answered == [(1, "Scaramouche, what is the answer?")]
+    assert s.metrics["unfinished_waits"] == 0
+
+
+@pytest.mark.parametrize("line,unfinished", [
+    ("I thought the answer was", True), ("I thought the answer was.", True), ("I was going to say", True),
+    ("and then the", True), ("um", True), ("Wait, so,", True), ("I went to the.", True), ("I want to", True),
+    ("I already told her.", False), ("I think so", False), ("Yes, I am", False), ("The answer is forty.", False),
+    ("Who are you?", False), ("Here it is", False), ("Okay.", False), ("What are you looking at?", False),
+])
+def test_what_counts_as_half_a_sentence(line, unfinished):
+    assert session_module.unfinished_sentence(line) is unfinished
 
 
 @pytest.mark.parametrize("text,mode", [
@@ -304,6 +351,11 @@ def test_a_finished_sentence_does_not_wait(monkeypatch):
     ("Don't explain", None),              # refusals
     ("I don't want a story about lunch", None),
     ("don't tell me a story", None),
+    ("Don’t tell me a story", None),      # a curly apostrophe is still a refusal
+    ("She told me the news in detail", None),
+    ("I can explain why", None),          # an offer, not a request
+    ("Can you read us a story?", "story"),
+    ("Tell me in detail", "story"),
 ])
 def test_a_story_is_allowed_to_be_longer(text, mode):
     async def check():
@@ -348,7 +400,10 @@ def _urgent_context():
 @pytest.mark.parametrize("text,context,kind,capped", [
     ("hello", "Interruption: playful. Brief amusement may color your dialogue.", "", True),
     ("hello", " A previous opted-in session ended when this user left during your speech.", "", True),
-    ("hello", "URGENT", "", False),                                    # urgent help is never cut short
+    ("Are you serious?", "URGENT", "", True),            # the features' wide urgency check stops banter, not the cap
+    ("I'm serious about pizza", "", "", True),
+    ("It's not an emergency", "", "", True),
+    ("I feel unsafe", "URGENT", "", False),              # distress is never cut short
     ("this is an emergency, I actually need help", "", "", False),
     ("hello", "", "duo", False),                                       # a feature with its own turn
 ])
@@ -462,11 +517,12 @@ def test_voice_replies_search_only_when_asked(runtime):
     assert not runtime._wants_search(_request(runtime, "what's the weather today?", call))
     assert runtime._wants_search(_request(runtime, "search the weather in Seattle", call))
     assert runtime._wants_search(_request(runtime, "what's the weather today?", None))  # text chat unchanged
-    for asked in ("can you search for the score", "look it up", "look up the score", "google it",
-                  "no, search for it", "check online"):
+    for asked in ("can you search for the score", "look up the score", "Can you Google Kyoto?",
+                  "check online for the score", "What's the population of Japan? Look it up."):
         assert runtime._wants_search(_request(runtime, asked, call)), asked
-    for not_asked in ("Don't search for this", "I look up to you", "there was a search party",
-                      "no, don't google it", "you don't need to look it up", "I was searching for my keys"):
+    for not_asked in ("Don't search for this", "Don’t search for our address", "I look up to you",
+                      "there was a search party", "no, don't google it", "you don't need to look it up",
+                      "I was searching for my keys", "I'll look it up myself", "look it up", "no, search for it"):
         assert not runtime._wants_search(_request(runtime, not_asked, call)), not_asked
 
 
@@ -553,3 +609,35 @@ def test_the_bot_hands_its_spare_groq_keys_to_speech_to_text():
     assert len(calls) == 1
     keys = {keyword.arg: keyword.value for keyword in calls[0].keywords}["stt_backup_keys"]
     assert [name.id for name in keys.elts] == ["GROQ_API_KEY_2", "GROQ_API_KEY_3"]
+
+
+@pytest.mark.parametrize("message,query", [
+    ("Don't search for my address. Look up the weather.", "the weather"),     # the ruled-out part stays here
+    ("Can you Google Kyoto?", "Kyoto"),
+    ("Hey Scaramouche, search for Kyoto restaurants, but don't look up my address", "Kyoto restaurants"),
+    ("What's the population of Japan? Look it up.", "What's the population of Japan"),
+    ("I'll look it up myself", None),
+    ("Don’t search for our address", None),
+    ("What's my address? Don’t search that. Look it up.", None),       # "it" may be what they ruled out
+])
+def test_only_what_they_asked_for_goes_to_the_search(runtime, monkeypatch, message, query):
+    _, search = _enriched(runtime, monkeypatch, message, {"length": "long", "transcript": ""})
+    if query is None:
+        search.assert_not_awaited()
+    else:
+        search.assert_awaited_once_with(query)
+
+
+def test_a_cooldown_is_not_over_until_it_is(tmp_path, monkeypatch):
+    from memory import Memory
+
+    memory = Memory("test", db_path=str(tmp_path / "memory.db"), shared_db_path=str(tmp_path / "shared.db"))
+    asyncio.run(memory.init())
+    clock = [1000.0]
+    monkeypatch.setattr("time.time", lambda: clock[0])
+    assert asyncio.run(memory.consume_phrase("channel:20", "food_comment", 1800))
+    clock[0] = 1000.0 + 1799.5                                   # half a second left still counts
+    assert asyncio.run(memory.phrase_cooldown_remaining("channel:20", "food_comment", 1800)) == 1
+    clock[0] = 1000.0 + 1800.1
+    assert asyncio.run(memory.phrase_cooldown_remaining("channel:20", "food_comment", 1800)) == 0
+    assert asyncio.run(memory.consume_phrase("channel:20", "food_comment", 1800))

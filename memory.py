@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import aiosqlite
 import asyncio
+import math
 import time
 import json
 import logging
@@ -1166,7 +1167,9 @@ class Memory:
                 row = await cur.fetchone()
         if not row:
             return 0
-        return max(0, int(cooldown_seconds - (time.time() - (row[0] or 0))))
+        # Rounded up: the last half second still counts, or a check at 1799.5 s of a 1800 s cooldown passes while
+        # consume_phrase() still refuses it.
+        return max(0, math.ceil(cooldown_seconds - (time.time() - (row[0] or 0))))
 
     async def get_bot_relationship(self, pair_key: str) -> dict:
         async with aiosqlite.connect(self.shared_db_path, timeout=15.0) as db:

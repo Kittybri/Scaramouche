@@ -131,9 +131,10 @@ unset, it is 600ms or the trailing-silence value if that is shorter).
 Silence/noise does not create an STT job. A wall-clock flush handles Discord ceasing
 to send silence packets. Different speakers have separate audio buffers. Overlap
 delays replies; a bounded same-user continuation can be joined. A line that stops where a sentence cannot end
-("I thought the answer was", "and", "um") or trails off waits up to 2 seconds from when they stopped for the same
-speaker to go on, and their next words are joined to it; a finished sentence does not wait. This is a heuristic,
-not perfect conversational endpointing.
+("I thought the answer was", "I was going to say", "and then the", "um") or trails off waits up to 2 seconds
+from when they stopped for the same speaker to go on, and their next words are joined to it; someone else talking
+in the pause does not end the wait (their turn stays queued). Finished answers ("I think so", "Yes, I am", "I
+already told her.") do not wait. This is a heuristic, not perfect conversational endpointing.
 
 Hard bounds: 2 sessions/bot, 1 per guild, 4 participants/session, 128 queued PCM
 frames, 2 pending STT jobs, 1 active STT request/session, 1 active LLM and 1 active
@@ -154,16 +155,20 @@ wait for STT to stop output. Its configured 320ms threshold is a tuning value,
 the `STTProvider` interface; current `supports_partials=False` is explicit.
 
 Each reply is generated as speech, not as a text message. The reply pipeline gets the length chosen for it (short or
-a few sentences, weighted by his mood, or up to about ten sentences when someone actually asks for a story or an
-explanation; a topic word or a refusal does not count), the last three minutes of the call labelled by speaker (at
-most 14 lines, his own included; the line he answers follows as the message instead of appearing twice) in place
-of the text channel's history, and the voice rules last, right before the line he answers. It searches the web only
-when someone asks him to look something up ("search ...", "look it up", "google it"; not "don't search" or "I look
-up to you"). Before text-to-speech, links (a Markdown link keeps its text), mentions, markdown, list markers in
-actual lists and emoji are removed, "2 * 3" is read as "2 times 3", and the reply is cut at the last whole sentence
-within 300 characters (short), 600 (a few sentences) or 1400 (a story); a title like "Mr." is not a sentence end.
-The cut also applies when a reply carries incidental context (an interruption, a reminder that someone once left
-mid-speech). Scripted lines, features with their own turn (duo handoffs, games) and urgent help are not cut.
+a few sentences, weighted by his mood, or up to about ten sentences when someone asks him for a story or an
+explanation; a topic word, a report, an offer or a refusal does not count), the last three minutes of the call
+labelled by speaker (at most 14 lines, his own included; the line he answers follows as the message instead of
+appearing twice) in place of the text channel's history, and the voice rules last, right before the line he
+answers. It searches the web only when someone asks him to look something up ("search the weather", "can you
+google Kyoto", "What's the population of Japan? Look it up."; not "don't search", "I'll look it up myself" or "I
+look up to you"), and only what they asked him to look up goes to the search provider, never a part they ruled out.
+Before text-to-speech, links (a Markdown link keeps its text), mentions, markdown, numbered-list markers and
+bullets and emoji are removed, "2 * 3" is read as "2 times 3", and the reply is cut within 300 characters (short),
+600 (a few sentences) or 1400 (a story): at the last whole sentence that fits, else the last clause break, else a
+short whole sentence, else a word, never after a title like "Mr.". The cut also applies when a reply carries
+incidental context (an interruption, a reminder that someone once left mid-speech, the features' check that stops
+banter on "Are you serious?"). Scripted lines, features with their own turn (duo handoffs, games), distress and a
+plain request for urgent help are not cut.
 
 ## Cancellation, memory and safety
 
@@ -182,8 +187,10 @@ there is no recording/debug archive. Only relevant handled transcripts enter the
 existing conversation/memory system. Lines said aloud in the call by enrolled participants are also kept in RAM for
 three minutes (at most 14 lines) as the call transcript, which goes with his next reply prompt in that call to the
 reply model, as a text channel's recent messages do. Older lines are deleted during the call, the whole transcript
-when the session stops, and a person's lines when they leave the call; a reply that was already being written
-when they left may still mention what they said aloud moments before. STT receives speech from humans in the active
+when the session stops, and a person's lines when they leave the call. A reply that was already being written
+when they left may still mention what they said aloud moments before, also to someone who joins before it is
+spoken; what he says then is part of the call and of his history with the person he answered, like anything else
+he says, so later replies can see it in his own words. STT receives speech from humans in the active
 VC to decide whether it addresses the bot; this is not on-device transcription.
 Already-transmitted provider requests cannot be recalled after a session ends. User input
 already accepted for generation may finish existing memory updates, but unsaid

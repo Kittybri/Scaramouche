@@ -317,23 +317,33 @@ class GroqSTT:
 
 
 # [text](link) keeps its text; a bare link goes, but not the full stop after it.
-_MD_LINKS = re.compile(r"\[([^\]\n]+)\]\((?:https?://|www\.)[^\s)]*\)")
+_MD_LINKS = re.compile(r"\[([^\]\n]+)\]\((?:https?://|www\.)(?:[^\s()]|\([^\s()]*\))*\)")  # Foo_(bar) links too
 _URLS = re.compile(r"(?:https?://|www\.)[^\s()<>\[\]]*[^\s()<>\[\].,;:!?'\"]")
 _DISCORD_TOKENS = re.compile(r"<(?:@[!&]?|#)\d+>|<a?:\w+:\d+>")
 _BULLETS = re.compile(r"^[ \t]*[-*•][ \t]+", re.M)
 _MARKUP = re.compile(r"\*\*|__|~~|\|\||`+|^\s*#{1,6}\s+|^[ \t]*[-*•][ \t]+", re.M)
-# Numbers that start lines are only list markers in an actual list (two or more list lines): "100. That is it."
-# on its own is speech.
-_NUMBERED = re.compile(r"^[ \t]*\d{1,2}[.)][ \t]+", re.M)
+# A number starting a line is a list marker only in a numbered list (numbered lines next to each other): "42. That
+# is my answer." on its own, or above a few bullets, is speech.
+_NUMBERED = re.compile(r"^[ \t]*\d{1,2}[.)][ \t]+")
 _EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\u200d\ufe0f]+")
+
+
+def _strip_numbered_lists(text):
+    lines = text.split("\n")
+    content = [i for i, line in enumerate(lines) if line.strip()]   # blank lines do not break a list
+    numbered = {i for i in content if _NUMBERED.match(lines[i])}
+    for position, i in enumerate(content):
+        neighbours = content[max(0, position - 1): position] + content[position + 1: position + 2]
+        if i in numbered and any(j in numbered for j in neighbours):
+            lines[i] = _NUMBERED.sub("", lines[i], count=1)
+    return "\n".join(lines)
 
 
 def speakable(text):
     """What text-to-speech should read: no links, Discord mentions or emoji codes, markdown, bullets or emoji."""
     text = _MD_LINKS.sub(r"\1", text or "")
     text = re.sub(r"\(\s*\)", "", _DISCORD_TOKENS.sub("", _URLS.sub("", text)))
-    if len(_NUMBERED.findall(text)) + len(_BULLETS.findall(text)) >= 2:
-        text = _NUMBERED.sub("", text)
+    text = _strip_numbered_lists(text)
     text = re.sub(r"(?<=\d)\s*[*×]\s*(?=\d)", " times ", text)  # 2 * 3 is arithmetic, not emphasis
     text = _EMOJI.sub("", _MARKUP.sub("", text)).replace("*", "")
     return re.sub(r"\s+([.,;:!?])", r"\1", re.sub(r"\s+", " ", text)).strip()
@@ -345,7 +355,8 @@ _ABBREVIATION = re.compile(r"\b(?:Mr|Mrs|Ms|Dr|St|Jr|Sr|Prof|Mt|vs|e\.g|i\.e)\.$
 
 
 def cap_spoken(text, limit):
-    """At most ``limit`` characters, ending at the last whole sentence that fits (or a word, if none does)."""
+    """At most ``limit`` characters: the last whole sentence that fits; else the last clause break; else a short whole
+    sentence; else a word. Never ends on a title like "Mr."."""
     text = (text or "").strip()
     if len(text) <= limit:
         return text
@@ -357,7 +368,23 @@ def cap_spoken(text, limit):
             ends.append(match.end())
     if ends and ends[-1] >= limit * 0.3:
         return text[: ends[-1]].strip()
-    cut = text[: limit - 1].rsplit(" ", 1)[0].rstrip(",;:—-(\"'“‘ ")
+    head = text[: limit - 1]  # room for the full stop
+    breaks = [match.start() for match in re.finditer(r"\s*(?:[,;:—–]|\s-\s)", head)]
+    if breaks and breaks[-1] >= limit * 0.3:
+        return _with_full_stop(head[: breaks[-1]], head)
+    if ends:
+        return text[: ends[-1]].strip()
+    return _with_full_stop(head.rsplit(" ", 1)[0], head)
+
+
+def _with_full_stop(cut, fallback):
+    def tidy(part):
+        return part.rstrip(",;:—–-(\"'“‘ ")
+
+    cut = tidy(cut)
+    while cut and _ABBREVIATION.search(cut):  # "...spoke with Mr." would sound finished
+        cut = tidy(cut.rsplit(" ", 1)[0]) if " " in cut else ""
+    cut = cut or tidy(fallback)
     return cut if cut.endswith((".", "!", "?", "…")) else cut + "."
 
 

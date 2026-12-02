@@ -1828,7 +1828,7 @@ async def _enrich_response_context(context, world_context):
         )
 
     if _wants_search(request):
-        context.grounding_bundle = await _grounded_search_bundle(request.user_message)
+        context.grounding_bundle = await _grounded_search_bundle(_search_query(request))
         context.search_sources = context.grounding_bundle.source_list
         fragments.factual.append(
             "FACT_MODE: accuracy and evidence come first; personality may add one brief remark"
@@ -1952,35 +1952,76 @@ def _voice_length_hint(request) -> str:
     return VOICE_LENGTH_HINTS.get((call or {}).get("length"), VOICE_LENGTH_HINTS["long"]) if call else ""
 
 
-# In a voice call only a clear request searches: "search the weather", "can you search...", "look it up", "look up
-# the score", "google it", "check online". Not "don't search", "I look up to you" or "a search party": a false match
-# added seconds of silence and sent what was said to the search provider.
-_VOICE_SEARCH = re.compile(
-    r"(?:^|[,.;!?]\s*|\b(?:you|please|pls|go|just|quickly|now)\s+)search\b"
-    r"|\bsearch\s+(?:for|the|up|online|what|how|who|where|when|why|if|whether)\b"
-    r"|\blook\s+(?:it|this|that|them)\s+up\b"
-    r"|\blook\s+up\s+(?!to\b|at\b|from\b|and\b)\w"
-    r"|\bgoogle\s+(?:it|this|that|the|what|how|who|where|when|why)\b"
-    r"|\bcheck\s+online\b|\bfind\s+(?:it|this|that|out)\s+online\b",
+# In a voice call only a clear request to him searches, and only what he was asked to look up goes to the search
+# provider: "Can you google Kyoto?", "search the weather in Seattle", "Scaramouche, look up the score", "What's the
+# population of Japan? Look it up." Not "Don't search for my address" (nor that part of a longer request), "I'll look
+# it up myself" or "I look up to you".
+_VOICE_ASK = (
+    r"^(?:(?:hey|hi|ok|okay|so|and|but|please|just|quickly|now|then|alright|well)\s+)*"
+    r"(?:(?:scaramouche|scara|wanderer)\s+)?"
+    r"(?:(?:can|could|would|will)\s+you\s+(?:please\s+|quickly\s+|just\s+)?|please\s+|go\s+(?:and\s+)?)?"
+)
+_VOICE_SEARCH_FOR = re.compile(
+    _VOICE_ASK + r"(?:search(?:\s+(?:the\s+web|online|google|up))?(?:\s+for)?|look\s+up|google|check\s+online\s+for"
+    r"|find\s+(?:out\s+)?online)\s+(?P<query>\S.*)$",
     re.I,
 )
-_VOICE_SEARCH_REFUSED = re.compile(r"\b(?:don'?t|do\s+not|no\s+need\s+to|never|not|stop|without)\b", re.I)
+_VOICE_LOOK_IT_UP = re.compile(
+    _VOICE_ASK + r"(?:look\s+(?:it|this|that|them)\s+up|google\s+(?:it|this|that)|search\s+(?:it|this|that)(?:\s+up)?"
+    r"|check\s+(?:it\s+|this\s+|that\s+)?online)\b",
+    re.I,
+)
+_VOICE_REFUSED = re.compile(r"\b(?:don't|dont|do\s+not|never|no\s+need|not)\b", re.I)
+# Where a query stops: at whatever they rule out ("Kyoto restaurants, but don't look up my address").
+_QUERY_STOP = re.compile(
+    r",?\s*\b(?:but|except|although|though)\b|,?\s*\band\s+(?=(?:don't|dont|do\s+not|not|never)\b)"
+    r"|,\s*(?=(?:don't|dont|do\s+not|not|never|no)\b)",
+    re.I,
+)
+_QUERY_END = re.compile(r"(?:\s+(?:for\s+me|please|real\s+quick|quickly|online|on\s+google))+$", re.I)
 
 
-def _asks_to_search_aloud(text: str) -> bool:
-    text = text or ""
-    for match in _VOICE_SEARCH.finditer(text):
-        if not _VOICE_SEARCH_REFUSED.search(re.split(r"[,.;!?]", text[: match.start()])[-1]):
-            return True
-    return False
+def _voice_search_query(text: str) -> str:
+    """What to look up for a request said aloud: only the part they asked for ("" when they asked for nothing)."""
+    text = (text or "").replace("’", "'").replace("‘", "'")
+    sentences = [s.strip() for s in re.split(r"[.!?;]+", text) if s.strip()]
+    requests, refer_back = set(), False
+    for index, sentence in enumerate(sentences):
+        starts = [0] + [m.end() for m in re.finditer(r",\s*", sentence)]   # a request may follow "Hey Scaramouche,"
+        for start in starts:
+            clause = sentence[start:]
+            match = _VOICE_SEARCH_FOR.match(clause)
+            if match:
+                requests.add(index)
+                query = _QUERY_END.sub("", _QUERY_STOP.split(match.group("query"))[0].strip(" ,"))
+                if query.lower() not in {"it", "this", "that", "them", ""}:
+                    return query
+                refer_back = True
+                break
+            if _VOICE_LOOK_IT_UP.match(clause):
+                requests.add(index)
+                refer_back = True
+                break
+    rest = [s for index, s in enumerate(sentences) if index not in requests]
+    if not refer_back or any(_VOICE_REFUSED.search(s) for s in rest):
+        # nothing asked for, or "it" could be the very thing they ruled out ("Don't search that. Look it up.")
+        return ""
+    return " ".join(rest).strip()  # "Look it up": the rest of what they said
+
+
+def _search_query(request) -> str:
+    """What goes to the search provider: in a voice call only the part they asked to look up."""
+    if getattr(request, "voice_call", None) and not request.use_search:
+        return _voice_search_query(request.user_message or "")
+    return request.user_message
 
 
 def _wants_search(request) -> bool:
-    """In a voice call only a clear request to look something up searches (see _VOICE_SEARCH)."""
+    """In a voice call only a clear request to look something up searches (see _voice_search_query)."""
     if request.use_search:
         return True
     if getattr(request, "voice_call", None):
-        return _asks_to_search_aloud(request.user_message or "")
+        return bool(_voice_search_query(request.user_message or ""))
     return needs_search(request.user_message)
 
 
