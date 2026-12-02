@@ -193,18 +193,19 @@ def select_response_length(serious: bool, depth: str, random_value: float) -> st
     return "Longer, dramatic."
 
 
-GROUP_CHAT_LENGTH = (
-    "One or two short sentences. Go longer only if the latest message asks "
-    "a genuine question that needs more detail or requests a story."
-)
+_GROUP_EXCEPTION = "the latest message asks a genuine question that needs more detail or requests a story."
+GROUP_CHAT_LENGTH = "One or two short sentences. Go longer only if " + _GROUP_EXCEPTION
 _VERY_SHORT_LENGTHS = ("2-5 words only.", "One sentence.")
 
 
 def select_group_chat_length(depth: str, random_value: float) -> str:
     """Group banter stays short: the RP-depth roll when it is already very short (keeping the two-word replies and
-    rpdepth low), otherwise one or two sentences instead of a long, dramatic reply."""
+    rpdepth low), otherwise one or two sentences instead of a long, dramatic reply. Either way a real question or a
+    request for a story may get more ("Tell me a bedtime story" must not be held to 2-5 words)."""
     rolled = select_response_length(False, depth, random_value)
-    return rolled if rolled in _VERY_SHORT_LENGTHS else GROUP_CHAT_LENGTH
+    if rolled in _VERY_SHORT_LENGTHS:
+        return rolled[:-1] + ", unless " + _GROUP_EXCEPTION
+    return GROUP_CHAT_LENGTH
 
 
 def resolve_time_context(

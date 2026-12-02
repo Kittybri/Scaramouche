@@ -35,6 +35,13 @@ def test_the_gap_is_tunable_but_never_longer_than_the_end_wait(monkeypatch):
     assert Limits.from_env().gap_ms == 450
     with pytest.raises(ValueError):
         Limits(gap_ms=1200)
+    monkeypatch.delenv("VOICE_PACKET_GAP_MS")
+    monkeypatch.setenv("VOICE_SPEECH_END_MS", "450")     # an existing shorter end wait keeps voice working
+    assert Limits.from_env().gap_ms == 450
+    assert Limits(end_ms=450).gap_ms == 450
+    monkeypatch.setenv("VOICE_PACKET_GAP_MS", "500")     # an explicit gap longer than it is still refused
+    with pytest.raises(ValueError):
+        Limits.from_env()
 
 
 # ── listening: speech-to-text moves to another key when one is rate limited ───
@@ -86,6 +93,12 @@ def test_what_he_says_reads_well_aloud():
     raw = "**Fine.** Look at https://example.com/x <@123> 😤 then *this* <:smug:42>\n- one\n2. two"
     assert speakable(raw) == "Fine. Look at then this one two"
     assert speakable("Plain words, kept as they are.") == "Plain words, kept as they are."
+    assert speakable("100. That is the answer.") == "100. That is the answer."      # not a list
+    assert speakable("42. That is the answer.") == "42. That is the answer."
+    assert speakable("1. first\n2. second") == "first second"                         # a list
+    assert speakable("2 * 3 = 6") == "2 times 3 = 6"
+    assert speakable("Read [the guide](https://example.com/guide) today.") == "Read the guide today."
+    assert speakable("See https://example.com/x. Then go.") == "See. Then go."
 
 
 def test_a_long_reply_is_cut_at_a_sentence_end():
@@ -94,7 +107,17 @@ def test_a_long_reply_is_cut_at_a_sentence_end():
     assert len(capped) <= 200 and capped.endswith(("?", "!", "."))
     assert reply.startswith(capped)
     assert cap_spoken("Short and done.", 200) == "Short and done."
-    assert cap_spoken("word " * 100, 50).endswith(".") and len(cap_spoken("word " * 100, 50)) <= 51
+    assert cap_spoken("word " * 100, 50).endswith(".") and len(cap_spoken("word " * 100, 50)) <= 50
+    assert len(cap_spoken("x" * 400, 300)) == 300
+
+
+def test_the_cut_respects_titles_and_quotes():
+    mr = "I spoke with Mr. Smith about the matter. He agreed with every single thing that I said there."
+    assert cap_spoken(mr, 70) == "I spoke with Mr. Smith about the matter."
+    only_title = "Yesterday afternoon I finally spoke with Mr. Smith about the whole matter at length, and he agreed."
+    assert cap_spoken(only_title, 70) == "Yesterday afternoon I finally spoke with Mr. Smith about the whole."
+    quoted = "He said \u201cStop.\u201d Then he walked away from the whole affair without another word."
+    assert cap_spoken(quoted, 30) == "He said \u201cStop.\u201d"
 
 
 # ── a session that knows the whole call ──────────────────────────────────────
@@ -124,15 +147,17 @@ def test_the_reply_knows_what_everyone_said_aloud():
 
         s = make_session(respond=respond)
         s.active = True
+        s.note_line(1, "make me something")
         s.note_line(2, "I will smack your ass")              # someone else in the call
         s.note_line(None, "Your bravado is almost endearing.")  # what he said
         s.note_line(1, "lol what about food")
         await s.answer(1, "lol what about food", s.generation, s.epochs[1])
         context = contexts[0]
         assert "CALL_TRANSCRIPT_BEGIN" in context and "CALL_TRANSCRIPT_END" in context
+        assert "Kit: make me something" in context
         assert "Pearl: I will smack your ass" in context
         assert "Scaramouche (you): Your bravado is almost endearing." in context
-        assert "Kit: lol what about food" in context
+        assert "lol what about food" not in context            # it follows as the message, not twice
         assert "Scaramouche (you): Hmph. Fine." in s.call_transcript()  # his reply goes in once spoken
 
     asyncio.run(check())
@@ -145,8 +170,31 @@ def test_old_lines_drop_out_of_the_transcript():
         at, uid, text = s.call_log[0]
         s.call_log[0] = (at - 400, uid, text)
         s.note_line(2, "just now")
+        assert [text for _, _, text in s.call_log] == ["just now"]     # forgotten, not only hidden
         transcript = s.call_transcript()
         assert "just now" in transcript and "long ago" not in transcript
+        at, uid, text = s.call_log[0]
+        s.call_log[0] = (at - 400, uid, text)
+        assert s.call_transcript() == "" and not s.call_log           # building a transcript forgets them too
+        s.note_line(1, "still here")
+        await s.stop()
+        assert not s.call_log                                          # nothing outlives the call
+
+    asyncio.run(check())
+
+
+def test_a_quiet_call_forgets_old_lines_too():
+    async def check():
+        s = make_session()
+        s.active = True
+        s.note_line(1, "from long ago")
+        at, uid, text = s.call_log[0]
+        s.call_log[0] = (at - 400, uid, text)
+        listener = asyncio.create_task(s.receive_loop())
+        await asyncio.sleep(0.1)
+        s.active = False
+        await asyncio.gather(listener, return_exceptions=True)
+        assert not s.call_log
 
     asyncio.run(check())
 
@@ -183,6 +231,63 @@ def test_heard_lines_go_into_the_transcript():
     asyncio.run(check())
 
 
+# ── listening: half a sentence waits for the rest ─────────────────────────────
+def _listen(monkeypatch, heard, follow_after=None, window=None):
+    """Kit (uid 1) says the lines in ``heard``; the second arrives ``follow_after`` seconds later. Returns what he
+    answered and the session."""
+    from voice_conversation.speech import Utterance
+
+    async def run():
+        lines = iter(heard)
+        answered = []
+
+        async def respond(uid, text, context):
+            answered.append(text)
+            return "Hmph."
+
+        if window is not None:
+            monkeypatch.setattr(session_module, "CONTINUATION_WINDOW_S", window)
+        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: next(lines))), respond=respond)
+        s.active = True
+        worker = asyncio.create_task(s.transcribe_loop())
+        now = time.monotonic()
+        s.enqueue(Utterance(1, b"pcm", now - 1.0, now))
+        if follow_after is not None:
+            await asyncio.sleep(follow_after)
+            s.enqueue(Utterance(1, b"pcm", now + follow_after, now + follow_after + 0.2))
+        for _ in range(80):
+            if answered:
+                break
+            await asyncio.sleep(0.05)
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+        if s.response_task:
+            await asyncio.gather(s.response_task, return_exceptions=True)
+        return answered, s
+
+    return asyncio.run(run())
+
+
+def test_an_unfinished_sentence_waits_for_the_rest(monkeypatch):
+    answered, s = _listen(monkeypatch, ["Scaramouche, I thought the answer was", "forty."], follow_after=0.4)
+    assert answered == ["Scaramouche, I thought the answer was forty."]
+    assert s.metrics["unfinished_waits"] == 1
+    # the transcript holds the finished line once, not its first half
+    assert [text for _, uid, text in s.call_log if uid == 1] == ["Scaramouche, I thought the answer was forty."]
+
+
+def test_half_a_sentence_is_still_answered_if_nothing_follows(monkeypatch):
+    answered, s = _listen(monkeypatch, ["Scaramouche, I thought the answer was"], window=0.3)
+    assert answered == ["Scaramouche, I thought the answer was"]
+    assert s.metrics["unfinished_waits"] == 1
+
+
+def test_a_finished_sentence_does_not_wait(monkeypatch):
+    answered, s = _listen(monkeypatch, ["Scaramouche, what is the answer?"])
+    assert answered == ["Scaramouche, what is the answer?"]
+    assert s.metrics["unfinished_waits"] == 0
+
+
 @pytest.mark.parametrize("text,mode", [
     ("tell me a story about the Shogun", "story"),
     ("can you explain the Fatui to me", "story"),
@@ -193,6 +298,12 @@ def test_heard_lines_go_into_the_transcript():
     ("ugh, story of my life", None),
     ("long story short, I left", None),
     ("let me explain", None),             # they are about to talk
+    ("Tell a bedtime story", "story"),
+    ("Walk us through it", "story"),
+    ("I love lore", None),                # a topic word is not a request
+    ("Don't explain", None),              # refusals
+    ("I don't want a story about lunch", None),
+    ("don't tell me a story", None),
 ])
 def test_a_story_is_allowed_to_be_longer(text, mode):
     async def check():
@@ -208,19 +319,52 @@ def test_a_story_is_allowed_to_be_longer(text, mode):
     asyncio.run(check())
 
 
-@pytest.mark.parametrize("draw,mode", [(0.1, "short"), (0.9, "long")])
-def test_whatever_the_model_writes_he_stops_at_the_limit(monkeypatch, draw, mode):
+@pytest.mark.parametrize("text,draw,mode", [
+    ("hello", 0.1, "short"), ("hello", 0.9, "long"), ("tell me a story", 0.5, "story"),
+])
+def test_whatever_the_model_writes_he_stops_at_the_limit(monkeypatch, text, draw, mode):
     async def check():
         said = []
-        monologue = "This goes on and on, as he does. " * 80
+        monologue = "This goes on and on, as he does. " * 100
         s = make_session(respond=AsyncMock(return_value=monologue),
                          synthesize=AsyncMock(side_effect=lambda uid, text: said.append(text) or b"a"))
         monkeypatch.setattr(session_module, "random", NS(random=lambda: draw, choice=lambda seq: seq[0]))
         s.active = True
-        await s.answer(1, "hello", s.generation, s.epochs[1])
+        await s.answer(1, text, s.generation, s.epochs[1])
         spoken = " ".join(said)
         assert len(spoken) <= SPOKEN_LIMITS[mode] and spoken.endswith(".")
         assert f"VOICE_LENGTH:{mode}" in s.respond.await_args.args[2]
+
+    asyncio.run(check())
+    assert SPOKEN_LIMITS == {"short": 300, "long": 600, "story": 1400}   # about 20, 40 and 95 seconds of speech
+
+
+def _urgent_context():
+    from voice_conversation.personality import interruption_context
+
+    return interruption_context("scaramouche", "urgent")
+
+
+@pytest.mark.parametrize("text,context,kind,capped", [
+    ("hello", "Interruption: playful. Brief amusement may color your dialogue.", "", True),
+    ("hello", " A previous opted-in session ended when this user left during your speech.", "", True),
+    ("hello", "URGENT", "", False),                                    # urgent help is never cut short
+    ("this is an emergency, I actually need help", "", "", False),
+    ("hello", "", "duo", False),                                       # a feature with its own turn
+])
+def test_incidental_context_does_not_switch_off_the_limit(monkeypatch, text, context, kind, capped):
+    async def check():
+        said = []
+        monologue = "This goes on and on, as he does. " * 100
+        s = make_session(respond=AsyncMock(return_value=monologue),
+                         synthesize=AsyncMock(side_effect=lambda uid, text: said.append(text) or b"a"))
+        monkeypatch.setattr(session_module, "random", NS(random=lambda: 0.9, choice=lambda seq: seq[0]))
+        s.active = True
+        if kind:   # a feature turn needs the features router's permission
+            s.feature_router = NS(permit=AsyncMock(return_value=True), handle_event=AsyncMock(return_value={}))
+        await s.answer(1, text, s.generation, s.epochs[1],
+                       feature_context=_urgent_context() if context == "URGENT" else context, feature_kind=kind)
+        assert (len(" ".join(said)) <= SPOKEN_LIMITS["long"]) is capped
 
     asyncio.run(check())
 
@@ -246,7 +390,7 @@ def test_scripted_lines_are_not_cut():
         said = []
         s = make_session(synthesize=AsyncMock(side_effect=lambda uid, text: said.append(text) or b"a"))
         s.active = True
-        line = "Fine. I'll leave you to your charming company. " * 12
+        line = "Fine. I'll leave you to your charming company. " * 40      # longer than every cap
         assert await s.submit(1, "", reply=line)
         await asyncio.wait_for(s.response_task, 3)
         assert " ".join(said) == line.strip()
@@ -318,6 +462,12 @@ def test_voice_replies_search_only_when_asked(runtime):
     assert not runtime._wants_search(_request(runtime, "what's the weather today?", call))
     assert runtime._wants_search(_request(runtime, "search the weather in Seattle", call))
     assert runtime._wants_search(_request(runtime, "what's the weather today?", None))  # text chat unchanged
+    for asked in ("can you search for the score", "look it up", "look up the score", "google it",
+                  "no, search for it", "check online"):
+        assert runtime._wants_search(_request(runtime, asked, call)), asked
+    for not_asked in ("Don't search for this", "I look up to you", "there was a search party",
+                      "no, don't google it", "you don't need to look it up", "I was searching for my keys"):
+        assert not runtime._wants_search(_request(runtime, not_asked, call)), not_asked
 
 
 def test_voice_replies_use_the_call_not_the_text_chat(runtime, monkeypatch):
@@ -348,3 +498,58 @@ def test_the_voice_rules_come_last_before_the_line_he_answers(runtime):
     runtime._assemble_response_prompt(text_context)
     assert "VOICE_CALL:" not in text_context.user_prompt   # text chat unchanged
     assert "In a group chat, answer the current message. Use the recent channel conversation" in text_context.system_prompt
+
+
+def _enriched(runtime, monkeypatch, message, voice_call):
+    """Run the real prompt enrichment for a message, with the slow lookups stubbed; a web search raises."""
+    from dataclasses import replace
+
+    from test_response_context import make_context
+
+    class Searched(Exception):
+        pass
+
+    context = make_context(runtime, message=message)
+    context.request = replace(context.request, voice_call=voice_call)
+    monkeypatch.setattr(runtime, "_retrieve_memory_context", AsyncMock(return_value=NS(fragments=[])))
+    monkeypatch.setattr(runtime.mem, "get_scene_state", AsyncMock(return_value=None))
+    monkeypatch.setattr(runtime.mem, "consume_phrase", AsyncMock(return_value=False))
+    monkeypatch.setattr(runtime, "_partner_prompt_context", AsyncMock(return_value=""))
+    monkeypatch.setattr(runtime, "_duo_prompt_context", AsyncMock(return_value=""))
+    search = AsyncMock(side_effect=Searched)
+    monkeypatch.setattr(runtime, "_grounded_search_bundle", search)
+    try:
+        asyncio.run(runtime._enrich_response_context(context, ""))
+    except Searched:
+        pass
+    return context, search
+
+
+def test_a_voice_reply_gets_the_spoken_length_in_the_prompt(runtime, monkeypatch):
+    context, _ = _enriched(runtime, monkeypatch, "hello", {"length": "short", "transcript": ""})
+    assert "len:One or two short spoken sentences." in context.fragments.raw_state
+    text_context, _ = _enriched(runtime, monkeypatch, "hello", None)
+    assert f"len:{text_context.derived.response_length_hint}" in text_context.fragments.raw_state
+
+
+@pytest.mark.parametrize("message,voice,searched", [
+    ("what's the weather in Seattle today?", True, False),
+    ("search the weather in Seattle", True, True),
+    ("Don't search for this", True, False),
+    ("what's the weather in Seattle today?", False, True),       # text chat unchanged
+])
+def test_the_reply_pipeline_searches_in_voice_only_when_asked(runtime, monkeypatch, message, voice, searched):
+    _, search = _enriched(runtime, monkeypatch, message, {"length": "long", "transcript": ""} if voice else None)
+    assert search.await_count == int(searched)
+
+
+def test_the_bot_hands_its_spare_groq_keys_to_speech_to_text():
+    import ast
+    import pathlib
+
+    source = (pathlib.Path(__file__).resolve().parents[1] / "bot.py").read_text(encoding="utf-8")
+    calls = [node for node in ast.walk(ast.parse(source))
+             if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "VoiceConversation"]
+    assert len(calls) == 1
+    keys = {keyword.arg: keyword.value for keyword in calls[0].keywords}["stt_backup_keys"]
+    assert [name.id for name in keys.elts] == ["GROQ_API_KEY_2", "GROQ_API_KEY_3"]

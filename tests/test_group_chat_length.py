@@ -43,7 +43,8 @@ def test_group_chat_keeps_replies_that_are_already_very_short(depth, roll, expec
         normal_chat=True, user={"rp_depth": depth}, raw=RawRelationshipState(), history=[],
         prior_last_active=None, random_value=roll,
     ).response_length_hint
-    assert hint == expected
+    assert hint.startswith(expected[:-1] + ",")
+    assert "requests a story" in hint     # "Tell me a bedtime story" is not held to 2-5 words
 
 
 def test_group_chat_trims_the_longer_rolls():

@@ -663,6 +663,8 @@ def test_structured_error_log_excludes_private_content_and_logs_unexpected_loudl
     ("eating ramen", .10, "", False, False),
     ("eating yo mom", .01, "SKIP", True, False),
     ("eating ramen", .01, "Hmph.", True, False),
+    ("eating ramen", .01, "SKIP: a joke about something else", True, False),   # text after the colon is not a comment
+    ("eating ramen", .01, "Hmph: whatever", True, False),
     ("change my pizza profile picture", .01, "", False, False),
     ("nice kite", .01, "", False, False),
 ])
@@ -671,14 +673,18 @@ async def test_contextual_food_comment(runtime, monkeypatch, content, roll, mode
     message = fake_message(runtime, content=content)
     interaction = classify(content, user_id=7, channel_id=20)
     model = Mock(return_value=model_result)
-    cooldown = AsyncMock(return_value=True)
+    remaining, used = AsyncMock(return_value=0), AsyncMock(return_value=True)
     monkeypatch.setattr(runtime, "_qai_blocking", model)
     monkeypatch.setattr(runtime, "remember_output", Mock())
-    monkeypatch.setattr(runtime.mem, "consume_phrase", cooldown)
+    monkeypatch.setattr(runtime.mem, "phrase_cooldown_remaining", remaining)
+    monkeypatch.setattr(runtime.mem, "consume_phrase", used)
     monkeypatch.setattr(runtime.random, "random", lambda: roll)
     assert await runtime._maybe_food_comment(message, interaction, prepared(content=content)) is sent
     assert model.called is generated
-    assert cooldown.await_count == int(sent)   # only a comment that is sent uses up the channel's turn
+    assert remaining.await_count == int(generated)   # the channel's turn is checked before asking the model
+    assert used.await_count == int(sent)              # and used up only by a comment that was sent
+    if sent:
+        assert used.await_args.args == ("channel:20", "food_comment", 30 * 60)
     if generated:
         assert model.call_args.args[0].endswith(content)
         assert "joke or metaphor" in model.call_args.args[0]
@@ -690,18 +696,55 @@ async def test_contextual_food_comment(runtime, monkeypatch, content, roll, mode
         assert interaction.selected_feature == "food"
 
 
-@async_test
-async def test_food_comments_wait_their_turn_in_a_channel(runtime, monkeypatch):
+def _food_setup(runtime, monkeypatch, *, remaining=0, model_result="COMMENT: Ramen again?"):
     message = fake_message(runtime, content="eating ramen")
     interaction = classify("eating ramen", user_id=7, channel_id=20)
-    cooldown = AsyncMock(return_value=False)          # already commented here recently
-    monkeypatch.setattr(runtime, "_qai_blocking", Mock(return_value="COMMENT: Ramen again?"))
-    monkeypatch.setattr(runtime.mem, "consume_phrase", cooldown)
+    model = Mock(return_value=model_result)
+    used = AsyncMock(return_value=True)
+    monkeypatch.setattr(runtime, "_qai_blocking", model)
+    monkeypatch.setattr(runtime, "remember_output", Mock())
+    monkeypatch.setattr(runtime.mem, "phrase_cooldown_remaining", AsyncMock(return_value=remaining))
+    monkeypatch.setattr(runtime.mem, "consume_phrase", used)
     monkeypatch.setattr(runtime.random, "random", lambda: .01)
+    return message, interaction, model, used
+
+
+@async_test
+async def test_food_comments_wait_their_turn_in_a_channel(runtime, monkeypatch):
+    message, interaction, model, used = _food_setup(runtime, monkeypatch, remaining=600)   # commented recently
     assert await runtime._maybe_food_comment(message, interaction, prepared(content="eating ramen")) is False
+    model.assert_not_called()                         # no model call while the channel is on cooldown
     message.channel.send.assert_not_awaited()
-    assert cooldown.await_args.args == ("channel:20", "food_comment", runtime.FOOD_COMMENT_COOLDOWN_S)
+    used.assert_not_awaited()
     assert interaction.selected_feature != "food"     # the turn is left free for a normal reaction
+    runtime.mem.phrase_cooldown_remaining.assert_awaited_once_with("channel:20", "food_comment", 30 * 60)
+
+
+@async_test
+async def test_a_food_comment_that_is_not_sent_does_not_use_up_the_turn(runtime, monkeypatch):
+    message, interaction, _, used = _food_setup(runtime, monkeypatch)
+    monkeypatch.setattr(interaction, "select", lambda feature: False)   # something else took this message
+    assert await runtime._maybe_food_comment(message, interaction, prepared(content="eating ramen")) is False
+    used.assert_not_awaited()
+    message, interaction, _, used = _food_setup(runtime, monkeypatch)
+    message.channel.send = AsyncMock(side_effect=RuntimeError("discord is down"))
+    await runtime._maybe_food_comment(message, interaction, prepared(content="eating ramen"))
+    used.assert_not_awaited()                         # a failed send leaves the turn for the next one
+
+
+@async_test
+async def test_two_food_messages_at_once_get_one_comment(runtime, monkeypatch):
+    message, interaction, model, used = _food_setup(runtime, monkeypatch)
+    other = fake_message(runtime, content="eating ramen")
+    results = await asyncio.gather(
+        runtime._maybe_food_comment(message, interaction, prepared(content="eating ramen")),
+        runtime._maybe_food_comment(other, classify("eating ramen", user_id=7, channel_id=20),
+                                    prepared(content="eating ramen")),
+    )
+    assert sorted(results) == [False, True]
+    assert model.call_count == 1 and used.await_count == 1
+    assert message.channel.send.await_count + other.channel.send.await_count == 1
+    assert not runtime._FOOD_COMMENT_DECIDING          # nothing is left marked as deciding
 
 
 @pytest.mark.parametrize("commented", [True, False])

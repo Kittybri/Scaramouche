@@ -61,11 +61,54 @@ STORY_LENGTH = (
 )
 # The most he says in one reply, whatever the model writes: cut at the last whole sentence that fits.
 SPOKEN_LIMITS = {"short": 300, "long": 600, "story": 1400}
-_ASKS_FOR_LENGTH = re.compile(
-    r"\b(?:(?:tell|give|read)\s+(?:me|us)\b[^.?!]{0,20}?\bstor(?:y|ies)|stor(?:y|ies)\s+(?:time|about)|"
-    r"tell\s+(?:me|us)\s+(?:about\s+(?!it\b)|everything)|(?<!let me )(?<!i'll )explain|describe|in\s+detail|lore)\b",
+# Asking for a story or an explanation unlocks the longest tier: "tell me a story", "tell us about the Fatui",
+# "can you explain...", "walk us through it", "what's the lore". A topic word alone ("I love lore") does not, nor a
+# refusal ("don't explain", "I don't want a story"), nor a saying ("tell me about it", "long story short").
+_LENGTH_REQUEST = re.compile(
+    r"\btell\s+(?:me\s+|us\s+)?(?:a|another|the|your|some|that|this)\s+(?:[\w'-]+\s+){0,2}?stor(?:y|ies)\b"
+    r"|\btell\s+(?:me|us)\s+(?:a\s+)?stor(?:y|ies)\b"
+    r"|\bstory\s*time\b"
+    r"|\btell\s+(?:me|us)\s+(?:about\s+(?!it\b)|everything\b)"
+    r"|\b(?:can|could|would|will)\s+you\s+(?:please\s+)?(?:explain|describe)\b"
+    r"|(?:^|[,.;!?]\s*|\bplease\s+|\bnow\s+|\bso\s+)(?:explain|describe)\b"
+    r"|(?<!let me )(?<!i'll )(?<!i will )\bexplain\s+(?:it|that|this|why|how|what|who|yourself|to\s+(?:me|us))\b"
+    r"|\bwalk\s+(?:me|us)\s+through\b"
+    r"|\bin\s+(?:more\s+|great\s+|full\s+)?detail\b"
+    r"|\b(?:what(?:'s|\s+is)|tell\s+(?:me|us))\s+(?:the|your)\s+lore\b",
     re.I,
 )
+_REFUSAL = re.compile(r"\b(?:don'?t|do\s+not|doesn'?t|no|never|not|stop|without)\b", re.I)
+
+
+def asks_for_length(text):
+    """Whether they asked for a story or an explanation, and did not refuse one in the same breath."""
+    text = text or ""
+    for match in _LENGTH_REQUEST.finditer(text):
+        if not _REFUSAL.search(re.split(r"[,.;!?]", text[: match.start()])[-1]):
+            return True
+    return False
+
+
+# A line that stops where a sentence cannot end ("the answer was", "and", "um") or trails off ("...", a dash or
+# comma): the speaker is most likely still going. With a full stop, only words that never end a sentence count.
+_UNFINISHED_BARE = re.compile(
+    r"(?:\b(?:the|a|an|to|of|for|with|from|into|about|and|or|but|so|because|if|that|than|then|maybe|like|is|was|"
+    r"are|were|am|be|been|my|your|his|her|their|our|its|in|on|at|by|um+|uh+|er+|erm)|,|\.\.\.|…|-|—)\s*$",
+    re.I,
+)
+_UNFINISHED_STOPPED = re.compile(
+    r"\b(?:the|a|an|and|or|but|because|if|my|your|his|her|their|our|um+|uh+|er+|erm)\.\s*$", re.I,
+)
+# How long after someone stopped an unfinished line waits for them to go on: the same window in which their next
+# words are joined to it.
+CONTINUATION_WINDOW_S = 2.0
+# How long lines said aloud stay in the call transcript (and in memory).
+CALL_WINDOW_S = 180
+
+
+def unfinished_sentence(text):
+    text = (text or "").strip()
+    return bool(_UNFINISHED_BARE.search(text) or _UNFINISHED_STOPPED.search(text))
 
 
 def short_reply_odds(mood) -> float:
@@ -385,14 +428,29 @@ class Session:
         """Something said aloud in the call (uid None: by him), for the next reply's context."""
         text = " ".join((text or "").split())[:300]
         if text:
+            self.prune_call_log()
             self.call_log.append((time.monotonic(), uid, text))
 
-    def call_transcript(self, window=180):
-        """The last few minutes of the call, oldest first, labelled by speaker ("" if nothing was said)."""
-        now, lines = time.monotonic(), []
-        for at, uid, text in self.call_log:
-            if now - at > window:
-                continue
+    def prune_call_log(self):
+        """Forget lines older than the transcript window: three minutes is how long they are kept, not only shown."""
+        now = time.monotonic()
+        while self.call_log and now - self.call_log[0][0] > CALL_WINDOW_S:
+            self.call_log.popleft()
+
+    def call_transcript(self, answering=None):
+        """The last few minutes of the call, oldest first, labelled by speaker ("" if nothing was said).
+
+        ``answering`` (uid, text) leaves out the line being answered: it follows the transcript as the message.
+        """
+        self.prune_call_log()  # what is left is within the window
+        lines, entries = [], list(self.call_log)
+        if answering:
+            said = " ".join((answering[1] or "").split())[:300]
+            for index in range(len(entries) - 1, -1, -1):
+                if entries[index][1] == answering[0] and entries[index][2] == said:
+                    del entries[index]
+                    break
+        for _, uid, text in entries:
             if uid is None:
                 who = f"{self.name.capitalize()} (you)"
             else:
@@ -527,6 +585,7 @@ class Session:
                         self.enqueue(utterance)
                 for utterance in self.segmenter.expire(time.monotonic()):
                     self.enqueue(utterance)
+                self.prune_call_log()
                 await asyncio.sleep(0.02)
         except asyncio.CancelledError:
             raise
@@ -627,7 +686,6 @@ class Session:
                 self.metrics["echo_dropped"] += 1
                 self.decision("discarded_echo", uid)
                 continue
-            self.note_line(uid, text)
             if self.leave_requested:
                 continue
             mode = self.user_interrupt.get(uid, self.interrupt_mode)
@@ -654,10 +712,8 @@ class Session:
                         self.decision("interrupt_arrived_after_playback", uid)
                 elif self.busy():
                     self.decision("interrupt_keyword_missed", uid)
-            continuing = bool(
-                re.search(r"(?:maybe|because|and|but|so|\.\.\.)\s*$", text, re.I)
-            )
-            continuing = continuing or uid in self.segmenter.speaking()
+            unfinished = unfinished_sentence(text)
+            continuing = unfinished or uid in self.segmenter.speaking()
             # Wait through overlapping humans/continuation pauses before replying.
             while self.active and self.segmenter.speaking():
                 await asyncio.sleep(0.05)
@@ -667,8 +723,22 @@ class Session:
                 self.metrics["dropped_stale_jobs"] += 1
                 self.decision("discarded_after_speech_wait", uid)
                 continue
-            if re.search(r"(?:maybe|because|and|but|so|\.\.\.)\s*$", text, re.I):
-                await asyncio.sleep(0.45)
+            if unfinished:
+                # "I thought the answer was..." and a pause: a sentence closes 600 ms after Discord stops sending,
+                # so a thinking pause can split one. Give the same speaker a moment to go on before answering half
+                # a sentence; their next words are joined below.
+                self.metrics["unfinished_waits"] += 1
+                deadline = utterance.ended + CONTINUATION_WINDOW_S
+                while self.active and self.jobs.empty() and time.monotonic() < deadline:
+                    if uid in self.segmenter.speaking():
+                        while (
+                            self.active
+                            and uid in self.segmenter.speaking()
+                            and time.monotonic() - utterance.ended <= self.limits.stale_seconds
+                        ):
+                            await asyncio.sleep(0.05)
+                        break
+                    await asyncio.sleep(0.05)
             # One bounded same-speaker continuation. Other speakers retain their
             # own jobs; their audio/text is never merged into this user's turn.
             if continuing and not self.jobs.empty():
@@ -707,6 +777,8 @@ class Session:
                 or epoch != self.epochs[uid]
             ):
                 continue
+            # The finished line goes into the call transcript once, a joined continuation included.
+            self.note_line(uid, text)
             if self.on_spoken_leave and is_spoken_leave_command(text, self.name):
                 self.leave_requested = True
                 self.decision("spoken_leave_requested", uid)
@@ -863,14 +935,27 @@ class Session:
         audio_override=None,
         feature_kind="",
     ):
+        from .personality import urgent
+
         start = time.monotonic()
         self.completed, self.total = 0, 0
+        # An ordinary generated reply gets the mood/story length and the spoken cap, also when it carries incidental
+        # context (an interruption, a reminder that they once left mid-speech). Lines a feature supplies, features
+        # with their own turn (duo handoffs, games) and urgent help are not shortened. A duo turn is known by its
+        # context as well (as for "bot_spoken" below).
+        ordinary = (
+            reply_override is None
+            and audio_override is None
+            and not feature_kind
+            and not (feature_context or "").startswith("STRUCTURED VOICE DUO:")
+        )
+        shaped = ordinary and "URGENT:" not in (feature_context or "") and not urgent(text or "")
         mode = "long"
-        if self.mood_of and not feature_context and reply_override is None and audio_override is None:
-            if _ASKS_FOR_LENGTH.search(text or ""):
+        if shaped:
+            if asks_for_length(text):
                 mode = "story"
                 self.metrics["story_replies"] += 1
-            else:
+            elif self.mood_of:
                 try:
                     mood = await self.mood_of(uid)
                 except Exception:
@@ -881,7 +966,7 @@ class Session:
         length = {"short": SHORT_LENGTH, "long": FREE_LENGTH, "story": STORY_LENGTH}[mode]
         context = "Voice conversation: output spoken dialogue only; no narration or stage directions. " + length
         context += f" VOICE_LENGTH:{mode}"
-        transcript = self.call_transcript()
+        transcript = self.call_transcript(answering=(uid, text))
         if transcript:
             context += "\n" + transcript + "\n"
         context += " " + feature_context
@@ -895,8 +980,6 @@ class Session:
             context += (
                 f" Completed chunk fraction: {self.interruption['progress']:.2f}."
             )
-            from .personality import urgent
-
             acknowledge = bool(
                 self.interruption.get("was_speaking")
                 and self.interruption.get("playback_stopped_at") is not None
@@ -969,7 +1052,7 @@ class Session:
                 self.metrics["dropped_stale_jobs"] += 1
                 return
             spoken = speakable(_MEMORY_LABEL.sub("", reply or ""))
-            if reply_override is None and not feature_context:
+            if shaped:
                 spoken = cap_spoken(spoken, SPOKEN_LIMITS[mode])
             pieces = spoken_pieces(spoken[:12000])
             if not pieces:
@@ -1113,6 +1196,7 @@ class Session:
 
     async def stop(self):
         self.active = False
+        self.call_log.clear()
         leave_task = self.leave_task
         if leave_task and leave_task is not asyncio.current_task():
             leave_task.cancel()

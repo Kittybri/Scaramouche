@@ -1952,12 +1952,35 @@ def _voice_length_hint(request) -> str:
     return VOICE_LENGTH_HINTS.get((call or {}).get("length"), VOICE_LENGTH_HINTS["long"]) if call else ""
 
 
+# In a voice call only a clear request searches: "search the weather", "can you search...", "look it up", "look up
+# the score", "google it", "check online". Not "don't search", "I look up to you" or "a search party": a false match
+# added seconds of silence and sent what was said to the search provider.
+_VOICE_SEARCH = re.compile(
+    r"(?:^|[,.;!?]\s*|\b(?:you|please|pls|go|just|quickly|now)\s+)search\b"
+    r"|\bsearch\s+(?:for|the|up|online|what|how|who|where|when|why|if|whether)\b"
+    r"|\blook\s+(?:it|this|that|them)\s+up\b"
+    r"|\blook\s+up\s+(?!to\b|at\b|from\b|and\b)\w"
+    r"|\bgoogle\s+(?:it|this|that|the|what|how|who|where|when|why)\b"
+    r"|\bcheck\s+online\b|\bfind\s+(?:it|this|that|out)\s+online\b",
+    re.I,
+)
+_VOICE_SEARCH_REFUSED = re.compile(r"\b(?:don'?t|do\s+not|no\s+need\s+to|never|not|stop|without)\b", re.I)
+
+
+def _asks_to_search_aloud(text: str) -> bool:
+    text = text or ""
+    for match in _VOICE_SEARCH.finditer(text):
+        if not _VOICE_SEARCH_REFUSED.search(re.split(r"[,.;!?]", text[: match.start()])[-1]):
+            return True
+    return False
+
+
 def _wants_search(request) -> bool:
-    """In a voice call only an explicit "search" / "look it up" searches: a web search added seconds of silence."""
+    """In a voice call only a clear request to look something up searches (see _VOICE_SEARCH)."""
     if request.use_search:
         return True
     if getattr(request, "voice_call", None):
-        return bool(_EXPLICIT_SEARCH.search(request.user_message or ""))
+        return _asks_to_search_aloud(request.user_message or "")
     return needs_search(request.user_message)
 
 
@@ -4284,6 +4307,9 @@ async def _handle_special_trigger(message, interaction, prepared):
 # At most one unprompted food comment per channel in this window: a long food conversation is not an invitation
 # to keep cutting in ("he is making us suffer by describing food").
 FOOD_COMMENT_COOLDOWN_S = 30 * 60
+# Channels where a food comment is being decided right now: one decision per channel at a time, so two food
+# messages arriving together cannot both get one.
+_FOOD_COMMENT_DECIDING = set()
 
 
 async def _maybe_food_comment(message, interaction, prepared):
@@ -4293,6 +4319,11 @@ async def _maybe_food_comment(message, interaction, prepared):
             or not interaction.allows("food", preemptive=True)
             or random.random() >= .10):
         return False
+    channel_id = prepared.channel_id
+    if channel_id in _FOOD_COMMENT_DECIDING:
+        return False
+    _FOOD_COMMENT_DECIDING.add(channel_id)
+    scope = f"channel:{channel_id}"
     prompt = (
         "Read the latest group chat message below. If it is genuinely about food or a meal, "
         "write COMMENT: followed by one short sentence as Scaramouche reacting to the specific "
@@ -4300,23 +4331,27 @@ async def _maybe_food_comment(message, interaction, prepared):
         "unsure, write only SKIP.\nLatest message: " + content
     )
     try:
+        # The channel's turn is checked before asking the model and used up only once a comment is actually sent.
+        if await mem.phrase_cooldown_remaining(scope, "food_comment", FOOD_COMMENT_COOLDOWN_S):
+            return False
         result = await asyncio.to_thread(_qai_blocking, prompt, 90)
         prefix, _, text = result.partition(":")
         if prefix.strip().upper() != "COMMENT":
             return False
         line = strip_narration(text.strip(), keep_if_empty=False)
-        if not line or not await mem.consume_phrase(
-            f"channel:{prepared.channel_id}", "food_comment", FOOD_COMMENT_COOLDOWN_S,
-        ) or not interaction.select("food"):
+        if not line or not interaction.select("food"):
             return False
         await message.channel.send(line, allowed_mentions=discord.AllowedMentions.none())
         remember_output(BOT_NAME, line, user_id=prepared.user_id, channel_id=prepared.channel_id)
+        await mem.consume_phrase(scope, "food_comment", FOOD_COMMENT_COOLDOWN_S)
         return True
     except asyncio.CancelledError:
         raise
     except Exception as exc:
         _pipeline_error("food_comment", exc, message, interaction)
         return interaction.outcome != Outcome.CONTINUE
+    finally:
+        _FOOD_COMMENT_DECIDING.discard(channel_id)
 
 
 async def _handle_tedtalk_followup(message, interaction, prepared):

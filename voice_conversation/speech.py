@@ -32,7 +32,9 @@ class Limits:
     dense_ratio: float = 0.4
     # Once Discord stops sending someone's audio at all, they have stopped talking (its own voice detection already
     # waited): close the sentence after this gap instead of the full end_ms. It waited 900 ms before replying.
-    gap_ms: int = 600
+    # 0 means the default: 600 ms, or end_ms when that is set shorter (an existing VOICE_SPEECH_END_MS=450 must
+    # keep working); only an explicit VOICE_PACKET_GAP_MS longer than end_ms is rejected.
+    gap_ms: int = 0
 
     @classmethod
     def from_env(cls):
@@ -44,10 +46,12 @@ class Limits:
             max_seconds=float(os.getenv("VOICE_MAX_UTTERANCE_SECONDS", "12")),
             endpoint_ratio=float(os.getenv("VOICE_ENDPOINT_SPEECH_RATIO", "0.35")),
             dense_ratio=float(os.getenv("VOICE_MIN_SPEECH_DENSITY", "0.4")),
-            gap_ms=int(os.getenv("VOICE_PACKET_GAP_MS", "600")),
+            gap_ms=int(os.getenv("VOICE_PACKET_GAP_MS") or 0),
         )
 
     def __post_init__(self):
+        if not self.gap_ms:
+            object.__setattr__(self, "gap_ms", min(600, self.end_ms))
         if not (60 <= self.start_ms <= self.minimum_ms <= 1000):
             raise ValueError("Invalid speech thresholds")
         if not (300 <= self.end_ms <= 2000 and 200 <= self.barge_ms <= 1500):
@@ -312,17 +316,32 @@ class GroqSTT:
             raise RuntimeError("stt_network") from None
 
 
-_URLS = re.compile(r"https?://\S+|www\.\S+")
+# [text](link) keeps its text; a bare link goes, but not the full stop after it.
+_MD_LINKS = re.compile(r"\[([^\]\n]+)\]\((?:https?://|www\.)[^\s)]*\)")
+_URLS = re.compile(r"(?:https?://|www\.)[^\s()<>\[\]]*[^\s()<>\[\].,;:!?'\"]")
 _DISCORD_TOKENS = re.compile(r"<(?:@[!&]?|#)\d+>|<a?:\w+:\d+>")
-_MARKUP = re.compile(r"\*\*|__|~~|\|\||`+|^\s*#{1,6}\s+|^\s*[-*•]\s+|^\s*\d+[.)]\s+", re.M)
+_BULLETS = re.compile(r"^[ \t]*[-*•][ \t]+", re.M)
+_MARKUP = re.compile(r"\*\*|__|~~|\|\||`+|^\s*#{1,6}\s+|^[ \t]*[-*•][ \t]+", re.M)
+# Numbers that start lines are only list markers in an actual list (two or more list lines): "100. That is it."
+# on its own is speech.
+_NUMBERED = re.compile(r"^[ \t]*\d{1,2}[.)][ \t]+", re.M)
 _EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\u200d\ufe0f]+")
 
 
 def speakable(text):
     """What text-to-speech should read: no links, Discord mentions or emoji codes, markdown, bullets or emoji."""
-    text = _DISCORD_TOKENS.sub("", _URLS.sub("", text or ""))
+    text = _MD_LINKS.sub(r"\1", text or "")
+    text = re.sub(r"\(\s*\)", "", _DISCORD_TOKENS.sub("", _URLS.sub("", text)))
+    if len(_NUMBERED.findall(text)) + len(_BULLETS.findall(text)) >= 2:
+        text = _NUMBERED.sub("", text)
+    text = re.sub(r"(?<=\d)\s*[*×]\s*(?=\d)", " times ", text)  # 2 * 3 is arithmetic, not emphasis
     text = _EMOJI.sub("", _MARKUP.sub("", text)).replace("*", "")
-    return re.sub(r"\s+", " ", text).strip()
+    return re.sub(r"\s+([.,;:!?])", r"\1", re.sub(r"\s+", " ", text)).strip()
+
+
+# A sentence ends at . ! ? or … (a closing quote or bracket may follow), but not after a title like "Mr.".
+_SENTENCE_END = re.compile(r"[.!?…]+[\"'”’)\]]*(?=\s|$)")
+_ABBREVIATION = re.compile(r"\b(?:Mr|Mrs|Ms|Dr|St|Jr|Sr|Prof|Mt|vs|e\.g|i\.e)\.$", re.I)
 
 
 def cap_spoken(text, limit):
@@ -330,10 +349,16 @@ def cap_spoken(text, limit):
     text = (text or "").strip()
     if len(text) <= limit:
         return text
-    ends = [m.end() for m in re.finditer(r"[.!?…](?=\s|$)", text) if m.end() <= limit]
+    ends = []
+    for match in _SENTENCE_END.finditer(text):
+        if match.end() > limit:
+            break
+        if not _ABBREVIATION.search(text[: match.end()].rstrip("\"'”’)]")):
+            ends.append(match.end())
     if ends and ends[-1] >= limit * 0.3:
         return text[: ends[-1]].strip()
-    return text[:limit].rsplit(" ", 1)[0].rstrip(",;:—-") + "."
+    cut = text[: limit - 1].rsplit(" ", 1)[0].rstrip(",;:—-(\"'“‘ ")
+    return cut if cut.endswith((".", "!", "?", "…")) else cut + "."
 
 
 def chunks(text, size=320):
