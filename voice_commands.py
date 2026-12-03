@@ -47,6 +47,27 @@ _BARE_INVITATION = re.compile(
 )
 
 
+# A request asking HIM to come in, as the whole of what was said: "Scara, can you join voice chat?", "Scara, join
+# us in vc please". Join words anywhere in a sentence used to be enough, so "Scara, can Pearl join voice chat?",
+# "Scara, I asked Pearl to join voice chat" and "Scara, nobody wants you to join voice chat" brought him in too.
+_JOIN_ASK = (
+    r"(?:(?:hey|ok|okay|so|yo|oh)\s+)*(?:please\s+)?"
+    r"(?:(?:can|could|will|would)\s+(?:you|u)\s+(?:please\s+)?|you\s+should\s+|(?:i\s+)?want\s+you\s+to\s+"
+    r"|i'd\s+like\s+you\s+to\s+|come\s+on\s+(?:and\s+)?|go\s+(?:and\s+)?)?"
+    r"(?:join|hop\s+(?:in|into|on)|jump\s+(?:in|into|on)|come\s+(?:in|into|to|on|join|hop\s+in)|connect\s+to"
+    r"|get\s+(?:in|into|on)|enter|start)"
+    r"(?:\s+(?:us|me|in|on|to|into|the|our|my|this|a|your))*\s+"
+)
+_JOIN_AFTER = (
+    r"(?:\s+(?:with\s+(?:me|us)|please|pls|now|again|real\s+quick|for\s+a\s+(?:bit|while|sec)))*"
+    r"(?:\s+(?:and|so|because|cause)\b.*)?\s*[?!.]*"
+)
+_JOIN_REQUEST = re.compile(
+    _JOIN_ASK + r"(?:voice|vc)(?:\s+(?:voice|vc))*(?:\s+(?:channel|chat|cahat|call))?" + _JOIN_AFTER
+)
+_JOIN_CALL_REQUEST = re.compile(_JOIN_ASK + r"(?:channel|call)" + _JOIN_AFTER)  # from a voice channel: theirs
+
+
 def _without_names(text, aliases):
     for alias in aliases:
         text = re.sub(r"\b" + re.escape(alias) + r"\b", " ", text)
@@ -70,12 +91,13 @@ def join_intent(text, name, in_voice=False):
     # "Scara, no voice chat please", "Scara, I can't join voice chat": a refusal, or about themselves
     if re.search(r"\b(?:no|can't|cant|cannot|couldn't|won't|wont|i'll|i\s+(?:can|could|will|would|was|am|just|already))\b", text):
         return False
+    request = _without_names(text, self_names)
     return bool(
-        re.search(r"\b(?:join|hop|come|connect|enter|get into|start)\b.{0,65}\b(?:voice|vc)\b", text)
+        _JOIN_REQUEST.fullmatch(request)
         # a bare "Scara, voice chat?" is a whole invitation; "Scara, voice chat ended." or "Scara, your voice chat was
         # fun yesterday" is a remark about it
-        or bool(_BARE_INVITATION.fullmatch(_without_names(text, self_names)))
-        or in_voice and re.search(r"\b(?:join|hop in|hop on|connect to)\b.{0,12}\b(?:channel|call)\b", text)
+        or _BARE_INVITATION.fullmatch(request)
+        or in_voice and _JOIN_CALL_REQUEST.fullmatch(request)
     )
 
 

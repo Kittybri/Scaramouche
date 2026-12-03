@@ -1847,6 +1847,11 @@ async def _enrich_response_context(context, world_context):
             f"{BOT_NAME} grounding confidence={context.grounding_bundle.confidence} "
             f"sources={len(context.grounding_bundle.sources)} user={request.user_id}",
         )
+    elif _search_unclear(request):
+        fragments.factual.append(
+            "SEARCH_UNCLEAR: they asked you to look something up but it was not clear what, so nothing was "
+            "searched; ask briefly what they want looked up instead of guessing"
+        )
 
     context.partner_prompt = await _partner_prompt_context(request.user_message)
     context.duo_prompt = await _duo_prompt_context(
@@ -1977,19 +1982,38 @@ _VOICE_REFUSED = re.compile(r"\b(?:don't|dont|do\s+not|never|no\s+need|not)\b", 
 # separate remark of their own ("tomorrow's weather, my appointment is at noon"); not inside a name ("Seattle,
 # Washington").
 _QUERY_STOP = re.compile(
-    r",?\s*\b(?:but|except|although|though)\b|,?\s*\band\s+(?=(?:don't|dont|do\s+not|not|never)\b)"
+    r",?\s*\b(?:but|except|although|though|because)\b|,?\s*\band\s+(?=(?:don't|dont|do\s+not|not|never)\b)"
     r"|,\s*(?=(?:don't|dont|do\s+not|not|never|no)\b)"
-    r"|,\s*(?=(?:my|i|i'm|i'll|i've|i'd|we|we're|our|it's|that's|there's|he|she|they|also|btw)\b)",
+    r"|,\s*(?=(?:my|i|i'm|i'll|i've|i'd|we|we're|our|it's|that's|there's|he|she|they|also|btw)\b)"
+    # their reason is not part of it: "tomorrow's weather, because my appointment is at noon", "..., since I'm out"
+    r"|,\s*(?=(?:since|as|cause|cuz|coz)\b)"
+    r"|\s+(?=(?:since|as|cause|cuz|coz)\s+(?:my|i|i'm|i'll|i've|we|we're|our|it's|there's)\b)",
     re.I,
 )
+# Where the next independent clause starts inside a sentence: "My appointment is at noon, what's the weather in
+# Kyoto" is a remark and then a question. Not inside a name ("Seattle, Washington").
+_NEXT_CLAUSE = re.compile(
+    r",\s*(?=(?:what|what's|whats|where|where's|when|who|who's|how|which|why|is|are|was|were|does|do|did|can|could"
+    r"|will|would|should|my|i|i'm|i'll|i've|i'd|we|we're|our|it's|that's|there's|he|she|they|also|btw)\b)",
+    re.I,
+)
+_ABOUT_THEMSELVES = re.compile(r"(?:my|i|i'm|i'll|i've|i'd|we|we're|we've|our|me)\b", re.I)
 # A sentence ends at . ! ? ; followed by a space or the end: not inside "3.5 miles", not after a title.
 _SENTENCE_BREAK = re.compile(r"((?<!\bMr)(?<!\bMrs)(?<!\bMs)(?<!\bDr)(?<!\bSt)[.!?;]+)(?=\s|$)", re.I)
 _NAMES_AND_FILLERS = re.compile(r"\b(?:hey|hi|ok|okay|so|and|but|please|just|scaramouche|scara|wanderer)\b", re.I)
 _QUERY_END = re.compile(r"(?:\s+(?:for\s+me|please|real\s+quick|quickly|online|on\s+google))+$", re.I)
 
 
-def _voice_search_query(text: str) -> str:
-    """What to look up for a request said aloud: only the part they asked for ("" when they asked for nothing)."""
+def _search_subject(text: str) -> str:
+    """What "look it up" points at in this stretch of speech: the independent clause nearest to the request that is
+    not a remark about themselves ("" if every clause is one)."""
+    clauses = [clause.strip(" ,") for clause in _NEXT_CLAUSE.split(text) if clause.strip(" ,")]
+    clauses = [clause for clause in clauses if not _ABOUT_THEMSELVES.match(clause)]
+    return clauses[-1] if clauses else ""
+
+
+def _voice_search_request(text: str) -> tuple[bool, str]:
+    """Whether they asked him to look something up aloud, and what exactly ("" when it is not clear what)."""
     text = (text or "").replace("’", "'").replace("‘", "'")
     parts = _SENTENCE_BREAK.split(text)
     sentences = [(parts[i].strip(), "?" in (parts[i + 1] if i + 1 < len(parts) else ""))
@@ -2004,7 +2028,7 @@ def _voice_search_query(text: str) -> str:
                 requests.add(index)
                 query = _QUERY_END.sub("", _QUERY_STOP.split(match.group("query"))[0].strip(" ,"))
                 if query.lower() not in {"it", "this", "that", "them", ""}:
-                    return query
+                    return True, query
                 refer_back, first_request = True, index if first_request is None else first_request
                 break
             if _VOICE_LOOK_IT_UP.match(clause):
@@ -2015,18 +2039,25 @@ def _voice_search_query(text: str) -> str:
                 refer_back, first_request = True, index if first_request is None else first_request
                 break
     if not refer_back:
-        return ""
+        return False, ""
     others = [sentence for index, (sentence, _) in enumerate(sentences) if index not in requests]
     if any(_VOICE_REFUSED.search(sentence) for sentence in others + [lead]):
-        return ""  # "it" could be the very thing they ruled out ("Don't search that. Look it up.")
-    # "Look it up": "it" is what they said just before, a question if there is one; never everything else they said
-    # ("My appointment is at noon. What's the weather in Kyoto? Look it up." searches only the weather).
-    before = [(sentence, question) for index, (sentence, question) in enumerate(sentences)
-              if index < first_request and index not in requests]
+        return True, ""  # "it" could be the very thing they ruled out ("Don't search that. Look it up.")
+    # "Look it up": "it" is the subject said right before it. First what leads up to it in the same sentence ("What's
+    # my appointment time? The weather in Kyoto, look it up." looks up the weather), else the sentence just before
+    # it; of either, only the clause nearest the request, never a remark about themselves ("My appointment is at
+    # noon, what's the weather in Kyoto? Look it up." looks up only the weather). Anything less clear is not
+    # guessed at: he asks what to look up.
     if _NAMES_AND_FILLERS.sub("", lead).strip(" ,"):  # not just "Scaramouche, look it up"
-        before.append((lead, sentences[first_request][1]))
-    questions = [sentence for sentence, question in before if question]
-    return questions[-1] if questions else (before[-1][0] if before else "")
+        return True, _search_subject(lead)
+    if not first_request:
+        return True, ""
+    return True, _search_subject(sentences[first_request - 1][0])
+
+
+def _voice_search_query(text: str) -> str:
+    """What to look up for a request said aloud: only the part they asked for ("" when they asked for nothing)."""
+    return _voice_search_request(text)[1]
 
 
 def _search_query(request) -> str:
@@ -2043,6 +2074,14 @@ def _wants_search(request) -> bool:
     if getattr(request, "voice_call", None):
         return bool(_voice_search_query(request.user_message or ""))
     return needs_search(request.user_message)
+
+
+def _search_unclear(request) -> bool:
+    """In a voice call they asked him to look something up, but not clearly what: nothing is searched."""
+    if request.use_search or not getattr(request, "voice_call", None):
+        return False
+    asked, query = _voice_search_request(request.user_message or "")
+    return asked and not query
 
 
 async def _channel_context_for(request) -> str:
@@ -2308,8 +2347,14 @@ async def get_response(user_id, channel_id, user_message, user, display_name,
                        author_mention, use_search=False, extra_context="",
                        is_owner=False, channel_obj=None, is_dm=False,
                        prior_last_active: float | None = None, defer_delivery=False,
-                       interaction=None, voice_call=None):
+                       interaction=None, voice_call=None, privacy_epoch=None):
     """Coordinate typed context, generation, learning, and final shaping."""
+    # Taken before the reply is generated: if their data is deleted meanwhile (a voice reply keeps generating
+    # after the call cancels it), nothing this reply would save is written back afterwards.
+    if privacy_epoch is None:
+        privacy_epoch = getattr(interaction, "privacy_epoch", None)
+    if privacy_epoch is None:
+        privacy_epoch = PRIVACY_DELETION.write_epoch(user_id)
     request = ResponseRequest(
         user_id, channel_id, user_message, display_name, author_mention,
         use_search, extra_context, is_owner, channel_obj, is_dm,
@@ -2338,24 +2383,30 @@ async def get_response(user_id, channel_id, user_message, user, display_name,
             context.grounding_bundle is not None, context.search_sources, 0, True,
         )
 
-    try:
-        await _apply_interaction_learning(context)
-    except asyncio.CancelledError:
-        raise
-    except (sqlite3.OperationalError, sqlite3.IntegrityError) as exc:
-        _response_error("interaction_learning", exc, request, subsystem="persistence")
-    except Exception as exc:
-        _response_error("interaction_learning", exc, request)
-
     refreshed_user = context.user
-    try:
-        refreshed_user = await _claim_response_progression(context)
-    except asyncio.CancelledError:
-        raise
-    except (sqlite3.OperationalError, sqlite3.IntegrityError) as exc:
-        _response_error("progression", exc, request, subsystem="persistence")
-    except Exception as exc:
-        _response_error("progression", exc, request)
+    async with PRIVACY_DELETION.writes(user_id, privacy_epoch) as may_write:
+        if not may_write:
+            logger.info("reply memory withheld: their data was deleted while it was generated", extra={
+                "user_id": user_id, "subsystem": "privacy",
+            })
+        else:
+            try:
+                await _apply_interaction_learning(context)
+            except asyncio.CancelledError:
+                raise
+            except (sqlite3.OperationalError, sqlite3.IntegrityError) as exc:
+                _response_error("interaction_learning", exc, request, subsystem="persistence")
+            except Exception as exc:
+                _response_error("interaction_learning", exc, request)
+
+            try:
+                refreshed_user = await _claim_response_progression(context)
+            except asyncio.CancelledError:
+                raise
+            except (sqlite3.OperationalError, sqlite3.IntegrityError) as exc:
+                _response_error("progression", exc, request, subsystem="persistence")
+            except Exception as exc:
+                _response_error("progression", exc, request)
 
     try:
         reply = await _finalize_character_reply(generated, refreshed_user)
@@ -2365,7 +2416,9 @@ async def get_response(user_id, channel_id, user_message, user, display_name,
         _response_error("finalize", exc, request)
         reply = fallback_reply(BOT_NAME, context.recent_replies)
     if not defer_delivery:
-        await _record_generated_reply_state(user_id, reply, channel_id=channel_id)
+        async with PRIVACY_DELETION.writes(user_id, privacy_epoch) as may_write:
+            if may_write:
+                await _record_generated_reply_state(user_id, reply, channel_id=channel_id)
     return reply
 
 
@@ -2383,9 +2436,11 @@ async def _record_generated_reply_state(user_id, reply, *, channel_id=None):
             logger.warning("self behavior event failed", extra={"user_id": user_id, "error_category": type(exc).__name__})
 
 
-async def _record_delivered_reply(user_id, reply):
+async def _record_delivered_reply(user_id, reply, privacy_epoch=None):
     """Record generated-output state only after the staged pipeline delivers it."""
-    await _record_generated_reply_state(user_id, reply)
+    async with PRIVACY_DELETION.writes(user_id, privacy_epoch) as may_write:
+        if may_write:
+            await _record_generated_reply_state(user_id, reply)
 
 
 def _qai_blocking(prompt, max_tokens=200):
@@ -3735,7 +3790,9 @@ async def _priority_reply(message, interaction):
     await message.reply(pieces[0], mention_author=False, allowed_mentions=discord.AllowedMentions.none())
     for piece in pieces[1:]:
         await message.channel.send(piece, allowed_mentions=discord.AllowedMentions.none())
-    await mem.add_message(message.author.id, interaction.channel_id, "assistant", reply)
+    async with PRIVACY_DELETION.writes(message.author.id, getattr(interaction, "privacy_epoch", None)) as may_write:
+        if may_write:
+            await mem.add_message(message.author.id, interaction.channel_id, "assistant", reply)
 
 
 def _cached_reference(message):
@@ -3806,6 +3863,8 @@ async def _dispatch_message(message):
         if await VOICE_COMMANDS.maybe_leave(message, command_ctx):
             interaction.consume("voice_leave")
             return
+        # taken before the check: a deletion that starts after it refuses what this message's reply would save
+        interaction.privacy_epoch = PRIVACY_DELETION.write_epoch(message.author.id)
         deletion_pending = await PRIVACY_DELETION.is_pending(message.author.id)
         if deletion_pending:
             command_name = command_ctx.command.name if command_ctx.command else ""
@@ -4130,11 +4189,13 @@ def _find_media_attachments(message, reference_message=None):
 
 async def _remember_media_delivery(message, interaction, prepared, kind, reply):
     try:
-        await mem.add_message(
-            prepared.user_id, prepared.channel_id, "user",
-            f"[{kind}]{' — '+prepared.content if prepared.content else ''}",
-        )
-        await mem.add_message(prepared.user_id, prepared.channel_id, "assistant", reply)
+        async with PRIVACY_DELETION.writes(prepared.user_id, getattr(interaction, "privacy_epoch", None)) as may_write:
+            if may_write:  # not if their data was deleted while the reply was being made
+                await mem.add_message(
+                    prepared.user_id, prepared.channel_id, "user",
+                    f"[{kind}]{' — '+prepared.content if prepared.content else ''}",
+                )
+                await mem.add_message(prepared.user_id, prepared.channel_id, "assistant", reply)
     except asyncio.CancelledError:
         raise
     except (sqlite3.OperationalError, sqlite3.IntegrityError) as exc:
@@ -4690,7 +4751,9 @@ async def _apply_post_response_effects(message, interaction, prepared):
 
 async def _record_assistant_delivery(message, interaction, prepared, content):
     try:
-        await mem.add_message(prepared.user_id, prepared.channel_id, "assistant", content)
+        async with PRIVACY_DELETION.writes(prepared.user_id, getattr(interaction, "privacy_epoch", None)) as may_write:
+            if may_write:  # not if their data was deleted while the reply was being made
+                await mem.add_message(prepared.user_id, prepared.channel_id, "assistant", content)
     except asyncio.CancelledError:
         raise
     except (sqlite3.OperationalError, sqlite3.IntegrityError) as exc:
@@ -4754,7 +4817,7 @@ async def _deliver_normal_reply(message, interaction, prepared, reply):
                 await _record_assistant_delivery(
                     message, interaction, prepared, f"[voice message] {reply}",
                 )
-                await _record_delivered_reply(prepared.user_id, reply)
+                await _record_delivered_reply(prepared.user_id, reply, getattr(interaction, "privacy_epoch", None))
                 await _run_home_roommate_side_effect(
                     message, interaction, user_id=prepared.user_id,
                     user=prepared.user, is_dm=prepared.is_dm, reply=reply,
@@ -4807,7 +4870,7 @@ async def _deliver_normal_reply(message, interaction, prepared, reply):
             _pipeline_error("text_delivery_continuation", exc, message, interaction, subsystem="delivery")
             break
     await _record_assistant_delivery(message, interaction, prepared, reply)
-    await _record_delivered_reply(prepared.user_id, reply)
+    await _record_delivered_reply(prepared.user_id, reply, getattr(interaction, "privacy_epoch", None))
     await _run_home_roommate_side_effect(
         message, interaction, user_id=prepared.user_id,
         user=prepared.user, is_dm=prepared.is_dm, reply=reply,
@@ -7347,6 +7410,7 @@ PRIVACY_DELETION = PrivacyDeletionCoordinator(mem.db_path, {
     "tarot_final": TAROT_STORE.forget,
     "restored_campaigns_final": RESTORATION_STORE.forget,
 })
+VOICE_CONVERSATION.privacy = PRIVACY_DELETION  # a voice reply still being made for them saves nothing
 
 from tarot_commands import TarotController
 from restored_status import ProviderStatus

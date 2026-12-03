@@ -129,7 +129,7 @@ async def test_pending_privacy_deletion_blocks_new_memory(runtime, monkeypatch):
     message = fake_message(runtime, content="hello again")
     context = NS(command=None, prefix=None, invoked_with=None)
     memory = NS(upsert_user=AsyncMock())
-    deletion = NS(is_pending=AsyncMock(return_value=True))
+    deletion = NS(is_pending=AsyncMock(return_value=True), write_epoch=lambda uid: 0)
     monkeypatch.setattr(runtime.bot, "get_context", AsyncMock(return_value=context))
     monkeypatch.setattr(runtime, "mem", memory)
     monkeypatch.setattr(runtime, "PRIVACY_DELETION", deletion)
@@ -395,6 +395,44 @@ async def test_text_delivery_controls_assistant_memory(runtime, monkeypatch):
     assert not await runtime._deliver_normal_reply(message, interaction, item, "reply")
     memory.add_message.assert_not_awaited()
     assert message.reply.await_count == 2
+
+
+@pytest.mark.parametrize("as_voice", [False, True])
+@async_test
+async def test_delivery_saves_nothing_when_their_data_was_deleted_after_the_message(runtime, monkeypatch, as_voice):
+    """A reply to a message that arrived before the person's deletion still goes out, but neither the line nor the
+    reply's state is written back into what the deletion emptied (ASTRA's final review of 33a23af)."""
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    message = fake_message(runtime)
+    message.reply.return_value = NS(id=103, content="reply", author=NS(id=999))
+    item = prepared(content="send me a voice message" if as_voice else "hello")
+    memory = NS(add_message=AsyncMock(), consume_phrase=AsyncMock(return_value=False))
+    deletion = PrivacyDeletionCoordinator(":memory:", {})
+    recorded = AsyncMock()
+    sent_voice = AsyncMock(return_value=True)
+    monkeypatch.setattr(runtime, "mem", memory)
+    monkeypatch.setattr(runtime, "PRIVACY_DELETION", deletion)
+    monkeypatch.setattr(runtime, "_record_generated_reply_state", recorded)
+    monkeypatch.setattr(runtime, "send_voice", sent_voice)
+    monkeypatch.setattr(runtime, "FISH_AUDIO_API_KEY", "test-key" if as_voice else "")
+    monkeypatch.setattr(runtime.random, "random", lambda: 0.5 if as_voice else 1.0)
+    monkeypatch.setattr(runtime, "maybe_react", AsyncMock())
+    monkeypatch.setattr(runtime.troll, "after_reply", AsyncMock())
+
+    interaction = classify(item.content, user_id=7, channel_id=20, guild_id=30)
+    interaction.privacy_epoch = deletion.write_epoch(7)
+    deletion._epochs[7] += 1                                   # their deletion ran while the reply was made
+    assert await runtime._deliver_normal_reply(message, interaction, item, "reply")
+    assert (sent_voice.await_count if as_voice else message.reply.await_count) == 1   # it still goes out
+    memory.add_message.assert_not_awaited()
+    recorded.assert_not_awaited()
+
+    interaction = classify(item.content, user_id=7, channel_id=20, guild_id=30)
+    interaction.privacy_epoch = deletion.write_epoch(7)        # a message that arrived after it
+    assert await runtime._deliver_normal_reply(message, interaction, item, "reply")
+    memory.add_message.assert_awaited_once()
+    recorded.assert_awaited_once()
 
 
 @async_test

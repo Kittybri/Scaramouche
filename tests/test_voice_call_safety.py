@@ -587,3 +587,787 @@ def test_the_first_ffmpeg_check_does_not_freeze_the_bot(monkeypatch):
         asyncio.run(check())
     finally:
         session_module.level_options.cache_clear()
+
+
+# ── ASTRA's final review of 33a23af ──────────────────────────────────────────
+def _rows_about(paths, uid):
+    """Every row in these SQLite files that belongs to the user: user_id columns and user-scoped keys."""
+    import sqlite3
+
+    found = {}
+    for path in paths:
+        with sqlite3.connect(path) as db:
+            tables = [row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+            for table in tables:
+                if table == "privacy_deletion_jobs":
+                    continue  # the deletion's own ledger
+                columns = [row[1] for row in db.execute(f"PRAGMA table_info({table})")]
+                checks = [f"{c}=?" for c in columns if c == "user_id"]
+                checks += [f"CAST({c} AS TEXT) LIKE ?" for c in columns if c in {"scope", "scope_key", "owner"}]
+                if not checks:
+                    continue
+                params = [uid if "LIKE" not in c else f"%:user:{uid}%" for c in checks]
+                count = db.execute(f"SELECT COUNT(*) FROM {table} WHERE {' OR '.join(checks)}", params).fetchone()[0]
+                if count:
+                    found[table] = count
+    return found
+
+
+def test_a_reply_still_being_made_when_their_data_is_deleted_writes_nothing_back(runtime, monkeypatch, tmp_path):
+    """The voice reply kept generating after the deletion cancelled it, then saved their message, mood and milestones
+    back into the database the deletion had just emptied."""
+    from memory import Memory
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        memory = Memory("audit", db_path=str(tmp_path / "audit.db"), shared_db_path=str(tmp_path / "shared.db"))
+        await memory.init()
+        await memory.upsert_user(7, "seven", "Seven")
+        await memory.add_message(7, 44, "user", "an older line")
+        monkeypatch.setattr(runtime, "mem", memory)
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {
+            "memory_local": memory.reset_user_local, "memory_shared": memory.reset_user_shared,
+        })
+        monkeypatch.setattr(runtime, "PRIVACY_DELETION", deletion)
+        monkeypatch.setattr(runtime, "_learn_user_state", AsyncMock())   # its own stores; the database is what counts
+        monkeypatch.setattr(runtime, "_self_model_policy", lambda: NS(observe=AsyncMock()))
+
+        async def context(request, user, interaction):
+            return runtime._minimal_response_context(request, user, interaction)
+
+        thinking, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_model(context):
+            thinking.set()
+            await release.wait()
+            return runtime.GeneratedResponse("Fine. Keep your plan.", context, False, "", 1, False)
+
+        monkeypatch.setattr(runtime, "_load_response_context", context)
+        monkeypatch.setattr(runtime, "_generate_character_reply", slow_model)
+        user = await memory.get_user(7)
+        reply = asyncio.create_task(runtime.get_response(
+            7, 44, "Scaramouche, I love you. My secret plan is to win.", user, "Seven", "<@7>", defer_delivery=True,
+        ))
+        await thinking.wait()
+        assert (await deletion.run(7)).complete
+        paths = (memory.db_path, memory.shared_db_path)
+        assert _rows_about(paths, 7) == {}                 # the deletion emptied the database
+        release.set()
+        assert await reply                                 # the reply still comes back for the call to drop
+        assert _rows_about(paths, 7) == {}                 # and nothing of theirs was written back
+
+        # a reply made after the deletion is new conversation and is saved as usual
+        reply = asyncio.create_task(runtime.get_response(7, 44, "Hello again.", {}, "Seven", "<@7>", defer_delivery=True))
+        await thinking.wait()
+        release.set()
+        await reply
+        assert _rows_about(paths, 7)
+
+    asyncio.run(check())
+
+
+def test_a_deletion_waits_for_writes_under_way_and_refuses_later_ones(tmp_path):
+    from memory import Memory
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        memory = Memory("audit", db_path=str(tmp_path / "audit.db"), shared_db_path=str(tmp_path / "shared.db"))
+        await memory.init()
+        order = []
+
+        async def wipe(uid):
+            order.append("wipe")
+            await memory.reset_user_local(uid)
+
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {"memory_local": wipe})
+        before = deletion.write_epoch(7)
+        writing, finish = asyncio.Event(), asyncio.Event()
+
+        async def reply_saving():
+            async with deletion.writes(7, before) as may_write:
+                assert may_write
+                writing.set()
+                await finish.wait()
+                await memory.add_message(7, 44, "user", "said just before the deletion")
+                order.append("saved")
+
+        saver = asyncio.create_task(reply_saving())
+        await writing.wait()
+        run = asyncio.create_task(deletion.run(7))
+        await asyncio.sleep(0.1)
+        assert order == [] and deletion.deleting(7)       # it waits for the write already under way
+        async with deletion.writes(7) as may_write:
+            assert not may_write                           # nothing new while it runs
+        finish.set()
+        await saver
+        assert (await run).complete
+        assert order == ["saved", "wipe"]                  # so that write is deleted with the rest
+        assert _rows_about((memory.db_path,), 7) == {}
+        async with deletion.writes(7, before) as may_write:
+            assert not may_write                           # a reply begun before the deletion stays refused
+        async with deletion.writes(7, deletion.write_epoch(7)) as may_write:
+            assert may_write                               # one begun after it is not
+        assert not deletion.deleting(7)
+
+    asyncio.run(check())
+
+
+def _started_voice(monkeypatch):
+    """A joined call with the live callbacks (respond, remember) built by the real start flow."""
+    from test_voice_integration import setup
+
+    service, ctx, channel = setup(monkeypatch)
+    channel.members = [ctx.author]
+    vc = NS(channel=channel, disconnect=AsyncMock(), listen=Mock(), is_listening=lambda: False)
+    channel.connect = AsyncMock(return_value=vc)
+    monkeypatch.setattr("voice_conversation.integration.shutil.which", lambda n: "/test/ffmpeg")
+    monkeypatch.setattr("voice_conversation.integration.ReceiveBackend.client_class", lambda s: object)
+
+    async def start(backend, client):
+        backend.vc, backend.active = client, True
+
+    async def start_session(session):
+        session.active = True
+
+    monkeypatch.setattr("voice_conversation.integration.ReceiveBackend.start", start)
+    monkeypatch.setattr("voice_conversation.integration.Session.start", start_session)
+    monkeypatch.setattr("voice_conversation.session.Segmenter", lambda *a: NS(users={}, metrics={}))
+    service.queue_greeting = Mock()
+    return service, ctx, channel
+
+
+def test_the_voice_reply_carries_when_it_started_and_saves_nothing_during_their_deletion(monkeypatch, tmp_path):
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        service, ctx, channel = _started_voice(monkeypatch)
+        deletion = PrivacyDeletionCoordinator(str(tmp_path / "ledger.db"), {})
+        service.privacy = deletion
+        try:
+            await service.command(ctx, "start")
+            session = service.sessions[5]
+            await session.respond(1, "Scaramouche, hello", "Voice context")
+            assert service.respond.call_args.kwargs["privacy_epoch"] == deletion.write_epoch(1)
+            deletion._epochs[1] += 1
+            deletion._deleting[1] += 1                     # their deletion is running
+            service.respond.reset_mock()
+            assert await session.respond(1, "Scaramouche, hello", "Voice context") == ""
+            service.respond.assert_not_awaited()           # nothing is made for them meanwhile
+            service.mem.upsert_user.reset_mock()
+            await session.remember(1, "Spoken part")
+            service.mem.add_message.assert_not_awaited()   # and what he just said to them is not saved
+            del deletion._deleting[1]
+            await session.remember(1, "Spoken part")
+            service.mem.add_message.assert_awaited_with(1, 10, "assistant", "[voice spoken] Spoken part")
+            deletion.is_pending = AsyncMock(return_value=True)   # a deletion left unfinished (retry pending)
+            assert await session.respond(1, "Scaramouche, hello", "Voice context") == ""
+            service.respond.assert_not_awaited()
+        finally:
+            await service.close()
+            await service.bot.close()
+
+    asyncio.run(check())
+
+
+def test_the_bot_wires_voice_and_text_replies_to_the_deletion(runtime):
+    assert runtime.VOICE_CONVERSATION.privacy is runtime.PRIVACY_DELETION
+    dispatch = inspect.getsource(runtime._dispatch_message)
+    taken = dispatch.index("interaction.privacy_epoch = PRIVACY_DELETION.write_epoch(message.author.id)")
+    assert taken < dispatch.index("await PRIVACY_DELETION.is_pending(message.author.id)")
+
+
+def test_a_text_reply_made_while_their_data_was_deleted_is_not_saved(runtime, monkeypatch):
+    from interaction_policy import InteractionContext
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        deletion = PrivacyDeletionCoordinator(":memory:", {})
+        monkeypatch.setattr(runtime, "PRIVACY_DELETION", deletion)
+        saved = AsyncMock()
+        monkeypatch.setattr(runtime, "mem", NS(add_message=saved))
+        monkeypatch.setattr(runtime, "_record_generated_reply_state", AsyncMock())
+        interaction = InteractionContext(user_id=7, channel_id=44)
+        interaction.privacy_epoch = deletion.write_epoch(7)
+        prepared = NS(user_id=7, channel_id=44, content="my plan")
+        deletion._epochs[7] += 1                            # deleted while the reply was being made
+        await runtime._record_assistant_delivery(NS(), interaction, prepared, "Fine.")
+        await runtime._remember_media_delivery(NS(), interaction, prepared, "image", "Fine.")
+        await runtime._record_delivered_reply(7, "Fine.", interaction.privacy_epoch)
+        saved.assert_not_awaited()
+        runtime._record_generated_reply_state.assert_not_awaited()
+        interaction.privacy_epoch = deletion.write_epoch(7)  # a message that arrived after it
+        await runtime._record_assistant_delivery(NS(), interaction, prepared, "Fine.")
+        saved.assert_awaited_once_with(7, 44, "assistant", "Fine.")
+
+    asyncio.run(check())
+
+
+def test_a_reply_to_a_message_from_before_their_deletion_saves_nothing(runtime, monkeypatch):
+    """The epoch is the one taken when their message arrived: a deletion that ran before the reply even began is
+    still noticed, and a reply that is not deferred records nothing either."""
+    from interaction_policy import classify
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        deletion = PrivacyDeletionCoordinator(":memory:", {})
+        monkeypatch.setattr(runtime, "PRIVACY_DELETION", deletion)
+        learned, claimed, recorded = AsyncMock(), AsyncMock(return_value={}), AsyncMock()
+        monkeypatch.setattr(runtime, "_apply_interaction_learning", learned)
+        monkeypatch.setattr(runtime, "_claim_response_progression", claimed)
+        monkeypatch.setattr(runtime, "_record_generated_reply_state", recorded)
+
+        async def context(request, user, interaction):
+            return runtime._minimal_response_context(request, user, interaction)
+
+        async def model(context):
+            return runtime.GeneratedResponse("Fine.", context, False, "", 1, False)
+
+        monkeypatch.setattr(runtime, "_load_response_context", context)
+        monkeypatch.setattr(runtime, "_generate_character_reply", model)
+        interaction = classify("hello", user_id=7, channel_id=44)
+        interaction.privacy_epoch = deletion.write_epoch(7)  # their message arrived
+        deletion._epochs[7] += 1                              # then their deletion ran, before the reply began
+        assert await runtime.get_response(7, 44, "hello", {}, "Seven", "<@7>", interaction=interaction)
+        learned.assert_not_awaited()
+        claimed.assert_not_awaited()
+        recorded.assert_not_awaited()
+
+        interaction = classify("hello", user_id=7, channel_id=44)
+        interaction.privacy_epoch = deletion.write_epoch(7)  # a message that arrived after it
+        assert await runtime.get_response(7, 44, "hello", {}, "Seven", "<@7>", interaction=interaction)
+        learned.assert_awaited_once()
+        claimed.assert_awaited_once()
+        recorded.assert_awaited_once()
+
+    asyncio.run(check())
+
+
+def test_a_priority_reply_made_while_their_data_was_deleted_is_not_saved(runtime, monkeypatch):
+    from interaction_policy import classify
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        deletion = PrivacyDeletionCoordinator(":memory:", {})
+        monkeypatch.setattr(runtime, "PRIVACY_DELETION", deletion)
+        saved = AsyncMock()
+        monkeypatch.setattr(runtime, "mem", NS(add_message=saved))
+        monkeypatch.setattr(runtime, "get_response", AsyncMock(return_value="Stay where you are."))
+        message = NS(author=NS(id=17, display_name="Seventeen", mention="<@17>"), channel=NS(id=22), guild=None,
+                     content="I feel unsafe and need someone.", reply=AsyncMock())
+        for deleted in (True, False):
+            interaction = classify(message.content, user_id=17, channel_id=17, direct=True)
+            interaction.user = {"trust": 10}
+            interaction.privacy_epoch = deletion.write_epoch(17)
+            if deleted:
+                deletion._epochs[17] += 1                     # deleted while the reply was being made
+            await runtime._priority_reply(message, interaction)
+            assert message.reply.await_count == (1 if deleted else 2)   # it is sent either way
+            assert saved.await_count == (0 if deleted else 1)          # and saved only when not deleted
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("line", [
+    "Scara, I can't go on like this.",
+    "I need help, I can't go on.",
+    "Go ahead, what's your favorite game?",
+])
+def test_go_on_inside_something_else_is_heard_while_he_talks(line):
+    """These were taken for "keep going" and ignored while he spoke: distress, and a question."""
+    from voice_conversation.session import asks_to_go_on
+
+    assert not asks_to_go_on(line)
+
+    async def check():
+        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode())))
+        s.active = True
+        s.focus, s.focus_until = 1, time.monotonic() + 60
+        s.interrupt = AsyncMock()
+        s.response_task = asyncio.get_running_loop().create_future()   # mid-reply
+        s.state = session_module.State.BOT_SPEAKING
+        worker = asyncio.create_task(s.transcribe_loop())
+        _hear(s, 1, line)
+        await asyncio.sleep(0.6)
+        assert s.pending_response_user == 1                # answered once he has stopped
+        await _stop(s, worker)
+        s.interrupt.assert_awaited()                       # he stops for them
+        assert s.metrics["asked_to_go_on"] == 0
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("line,go_on", [
+    ("Sorry, go ahead", True),
+    ("No, keep going", True),
+    ("Keep going, I'm listening", True),
+    ("No rush, take your time.", True),
+    ("There's no hurry, Scaramouche", True),
+    ("Don't mind me, carry on", True),
+    ("Continue the story", True),
+    ("go on go on", True),
+    ("Go ahead and tell me about Inazuma", False),         # a new request
+    ("Keep going with your plan, it's bad", False),        # something else said too
+    ("I'm listening", False),                              # only next to a request to go on
+    ("Don't keep going", False),                           # a refusal
+    ("Don't stop me now", False),
+    ("Keep going?", False),                                # a question asks something
+    ("Help, don't stop, someone is hurting me", False),    # needs an answer
+])
+def test_only_a_whole_request_to_go_on_counts(line, go_on):
+    from voice_conversation.session import asks_to_go_on
+
+    assert asks_to_go_on(line) is go_on
+
+
+def test_a_line_the_safety_check_flags_is_never_taken_for_go_on(monkeypatch):
+    """Whatever the protective check flags reaches him, even when its words are only "keep going"."""
+    import awareness_features
+    from voice_conversation.session import asks_to_go_on
+
+    real = awareness_features.classify_safety
+    monkeypatch.setattr(awareness_features, "classify_safety",
+                        lambda text: NS(protective=True) if "keep going" in text.lower() else real(text))
+    assert not asks_to_go_on("Keep going")
+    assert asks_to_go_on("Carry on")
+
+
+@pytest.mark.parametrize("text,in_voice,join", [
+    ("Scara, can Pearl join voice chat?", False, False),      # someone else joining
+    ("Scara, I asked Pearl to join voice chat.", False, False),
+    ("Scara, nobody wants you to join voice chat.", False, False),
+    ("Scara, tell Pearl to join vc", False, False),
+    ("Scara, Pearl should join vc", False, False),
+    ("Scara, can Pearl join the call?", True, False),
+    ("Scara, I asked Pearl to join the call", True, False),
+    ("Scara, join vc and no, I changed my mind", False, False),   # taken back
+    ("Scara, can you join voice chat?", False, True),         # asked to come in himself
+    ("Scara, join us in vc please", False, True),
+    ("Hey Scara, can you hop into voice chat real quick?", False, True),
+    ("Scara, I want you to join voice chat", False, True),
+    ("Scara, join the call please", True, True),
+])
+def test_he_joins_only_when_he_is_the_one_asked_to_come_in(text, in_voice, join):
+    assert bool(join_intent(text, "scaramouche", in_voice=in_voice)) is join
+
+
+@pytest.mark.parametrize("speaker,stops", [
+    (2, True),      # Pearl, whom he is answering
+    (1, False),     # Kit, the person he was talking with before
+])
+def test_the_person_he_is_answering_is_the_one_who_can_talk_over_him(speaker, stops):
+    """Talking with Kit, he greets Pearl and answers her: her words over his reply stop him, Kit's do not."""
+    async def check():
+        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode())))
+        s.active = True
+        s.focus, s.focus_until = 1, time.monotonic() + 60     # Kit keeps his attention
+        s.interrupt = AsyncMock()
+        s.current_user = 2                                    # the reply is for Pearl
+        s.response_task = asyncio.get_running_loop().create_future()
+        s.state = session_module.State.BOT_SPEAKING
+        worker = asyncio.create_task(s.transcribe_loop())
+        _hear(s, speaker, "I have no idea.")
+        await asyncio.sleep(0.3)
+        await _stop(s, worker)
+        assert s.interrupt.await_count == int(stops)
+
+    asyncio.run(check())
+
+
+def test_in_natural_mode_too_only_the_person_he_is_answering_stops_him():
+    async def check():
+        s = make_session()
+        s.active = True
+        s.interrupt_mode = "NATURAL"
+        s.focus, s.focus_until = 1, time.monotonic() + 60
+        s.interrupt = AsyncMock()
+        s.current_user = 2
+        s.response_task = asyncio.get_running_loop().create_future()
+        await s.speech(1, s.limits.barge_ms + 100, time.monotonic())
+        s.interrupt.assert_not_awaited()                      # Kit, not the one being answered
+        await s.speech(2, s.limits.barge_ms + 100, time.monotonic())
+        s.interrupt.assert_awaited_once()                     # Pearl
+        s.response_task.cancel()
+        s.response_task = None
+        s.interrupt.reset_mock()
+        await s.speech(1, s.limits.barge_ms + 100, time.monotonic())
+        s.interrupt.assert_awaited_once()                     # not answering anyone: the person he talks with
+
+    asyncio.run(check())
+
+
+def test_his_focus_can_still_tell_him_to_stop_while_he_answers_someone_else():
+    async def check():
+        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode())))
+        s.active = True
+        s.focus, s.focus_until = 1, time.monotonic() + 60
+        s.interrupt = AsyncMock()
+        s.current_user = 2
+        s.response_task = asyncio.get_running_loop().create_future()
+        s.state = session_module.State.BOT_SPEAKING
+        worker = asyncio.create_task(s.transcribe_loop())
+        _hear(s, 1, "Wait")
+        await asyncio.sleep(0.3)
+        await _stop(s, worker)
+        s.interrupt.assert_awaited_once()                     # an explicit "wait" still counts
+
+    asyncio.run(check())
+
+
+def test_the_person_he_is_answering_can_say_wait_before_he_speaks():
+    """While he is still preparing Pearl's answer (thinking, not speaking), her "wait" stops it."""
+    async def check():
+        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode())))
+        s.active = True
+        s.focus, s.focus_until = 1, time.monotonic() + 60
+        s.interrupt = AsyncMock()
+        s.current_user = 2
+        s.response_task = asyncio.get_running_loop().create_future()
+        s.state = session_module.State.THINKING
+        worker = asyncio.create_task(s.transcribe_loop())
+        _hear(s, 2, "Wait")
+        await asyncio.sleep(0.3)
+        await _stop(s, worker)
+        s.interrupt.assert_awaited_once()
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("played", [False, True])
+def test_a_newcomer_gets_the_short_window_only_once_his_greeting_was_heard(monkeypatch, played):
+    """The window opened as soon as the greeting was scheduled, even when it never played, and the greeting itself
+    then stretched it from 30 to 90 seconds."""
+    async def check():
+        monkeypatch.setattr("voice_conversation.integration.random.random", lambda: 0.75)
+        service = _service()
+        s = make_session(playback=NS(play=AsyncMock(return_value=played), stop=AsyncMock(),
+                                     vc=NS(is_playing=lambda: False), source=None))
+        s.active = True
+        s.focus, s.focus_until = 1, time.monotonic() + 60   # talking with Kit
+        pearl = NS(id=2, guild=NS(id=5), display_name="Pearl")
+        service.queue_greeting(s, pearl)
+        await asyncio.wait_for(asyncio.gather(*list(service.greeting_tasks.values())), 5)
+        await asyncio.gather(s.response_task, return_exceptions=True)   # the greeting has finished
+        s.playback.play.assert_awaited()                     # he did try to greet her
+        if not played:
+            assert 2 not in s.welcome_until                  # never heard: no window
+        else:
+            left = s.welcome_until[2] - time.monotonic()
+            assert 25 < left <= 30                           # heard: the short window, from when it ended
+            assert s.focus == 1
+            await s.dispatch_response(2, "Hi there!", s.epochs[2], time.monotonic(), {})
+            await asyncio.gather(s.response_task, return_exceptions=True)
+            assert s.welcome_until[2] - time.monotonic() > 80   # once he answers her, the longer one
+
+    asyncio.run(check())
+
+
+def test_a_start_cancelled_halfway_leaves_no_connection_behind(monkeypatch):
+    """Cancelled after the connection was made (during the FFmpeg check): the client stayed connected, and neither
+    leave() nor close() could disconnect it."""
+    from test_voice_integration import setup
+    from voice_conversation.integration import ReceiveBackend
+
+    async def check():
+        service, ctx, channel = setup(monkeypatch)
+        client = NS(channel=channel, disconnect=AsyncMock(), listen=lambda *a: None, is_listening=lambda: False)
+        channel.connect = AsyncMock(return_value=client)
+        monkeypatch.setattr("voice_conversation.integration.shutil.which", lambda n: "/test/ffmpeg")
+        monkeypatch.setattr(ReceiveBackend, "client_class", lambda self: object)
+        checking, never = asyncio.Event(), asyncio.Event()
+
+        async def slow_check():
+            checking.set()
+            await never.wait()
+
+        monkeypatch.setattr("voice_conversation.integration.prepare_level_options", slow_check)
+        try:
+            start = asyncio.create_task(service.command(ctx, "start"))
+            await checking.wait()
+            assert service.clients and not service.sessions   # connected; no session yet
+            start.cancel()
+            await asyncio.gather(start, return_exceptions=True)
+            assert start.cancelled()                           # the cancellation still goes through
+            client.disconnect.assert_awaited_once()
+            assert not service.clients and not service.sessions
+        finally:
+            await service.bot.close()
+
+    asyncio.run(check())
+
+
+def test_leave_and_close_disconnect_a_connection_that_never_got_a_session():
+    async def check():
+        service = _service()
+        stray = NS(disconnect=AsyncMock())
+        service.clients[5] = stray
+        await service.leave(5)
+        stray.disconnect.assert_awaited_once()
+        assert not service.clients
+        other = NS(disconnect=AsyncMock())
+        service.clients[6] = other
+        await service.close()
+        other.disconnect.assert_awaited_once()
+        assert not service.clients
+
+    asyncio.run(check())
+
+
+def test_an_old_line_does_not_count_as_echo_again_after_he_says_something_else(monkeypatch):
+    """"Try again" five minutes after he said it is someone talking, also once he has just said something else:
+    the time of his latest line used to count for every line he remembered."""
+    import types
+
+    offset = [0.0]
+    clock = types.SimpleNamespace(**{name: getattr(time, name) for name in dir(time) if not name.startswith("_")})
+    clock.monotonic = lambda: time.monotonic() + offset[0]
+    monkeypatch.setattr(session_module, "time", clock)
+
+    async def check():
+        s = make_session(respond=AsyncMock(side_effect=["Try again.", "Whatever you say, then."]))
+        s.active = True
+        await s.answer(1, "hello", s.generation, s.epochs[1])
+        assert s.echo_of_own_words("try again", clock.monotonic())             # just said: its echo
+        offset[0] += 300                                                      # five minutes later
+        assert not s.echo_of_own_words("try again", clock.monotonic())
+        await s.answer(1, "again", s.generation, s.epochs[1])                 # he says something else
+        assert s.echo_of_own_words("whatever you say then", clock.monotonic())
+        assert not s.echo_of_own_words("try again", clock.monotonic())        # still someone talking
+
+    asyncio.run(check())
+
+
+def test_a_line_discord_refused_to_play_is_not_taken_for_echo():
+    import discord
+
+    async def check():
+        playback = NS(play=AsyncMock(side_effect=discord.ClientException("Not connected to voice.")), stop=AsyncMock(),
+                      vc=NS(is_playing=lambda: False), source=None)
+        s = make_session(playback=playback, respond=AsyncMock(return_value="Try again."))
+        s.active = True
+        with contextlib.suppress(Exception):
+            await s.answer(1, "hello", s.generation, s.epochs[1])
+        assert "try again" not in s.recent_outputs
+        assert not s.echo_of_own_words("try again", time.monotonic())
+
+    asyncio.run(check())
+
+
+def test_a_line_cut_short_still_counts_as_echo_for_a_moment():
+    async def check():
+        async def cut(audio):
+            raise asyncio.TimeoutError                         # it was playing when the wait ran out
+
+        s = make_session(playback=NS(play=cut, stop=AsyncMock(), vc=NS(is_playing=lambda: False), source=None),
+                         respond=AsyncMock(return_value="Listen closely, fool."))
+        s.active = True
+        with contextlib.suppress(Exception):
+            await s.answer(1, "hello", s.generation, s.epochs[1], reply_override="Listen closely, fool.")
+        assert s.echo_of_own_words("listen closely fool", time.monotonic())
+        assert s.said_at["listen closely fool"][1] is not None            # and it is no longer "playing"
+
+    asyncio.run(check())
+
+
+def _fake_clock(monkeypatch):
+    """The session's clock, movable forward: (clock, offset list)."""
+    import types
+
+    offset = [0.0]
+    clock = types.SimpleNamespace(**{name: getattr(time, name) for name in dir(time) if not name.startswith("_")})
+    clock.monotonic = lambda: time.monotonic() + offset[0]
+    monkeypatch.setattr(session_module, "time", clock)
+    return clock, offset
+
+
+def test_a_line_still_playing_counts_as_echo():
+    async def check():
+        playing, finish = asyncio.Event(), asyncio.Event()
+
+        async def play(audio):
+            playing.set()
+            await finish.wait()
+            return True
+
+        s = make_session(playback=NS(play=play, stop=AsyncMock(), vc=NS(is_playing=lambda: False), source=None),
+                         respond=AsyncMock(return_value="Try again."))
+        s.active = True
+        reply = asyncio.create_task(s.answer(1, "hello", s.generation, s.epochs[1]))
+        await asyncio.wait_for(playing.wait(), 5)
+        assert s.echo_of_own_words("try again", time.monotonic())            # his voice while he says it
+        finish.set()
+        await reply
+
+    asyncio.run(check())
+
+
+def test_his_old_words_are_not_loosely_matched_while_he_says_something_else(monkeypatch):
+    """The loose match compared what was heard with every line he remembered, however old."""
+    clock, offset = _fake_clock(monkeypatch)
+
+    async def check():
+        s = make_session(respond=AsyncMock(side_effect=["Whatever you say then, fool.", "Try again."]))
+        s.active = True
+        await s.answer(1, "hello", s.generation, s.epochs[1])
+        offset[0] += 300                                                      # five minutes later
+        await s.answer(1, "again", s.generation, s.epochs[1])
+        s.state = session_module.State.BOT_SPEAKING                           # while he is speaking
+        assert not s.echo_of_own_words("whatever you say then you fool", clock.monotonic())   # someone quoting him
+        assert s.echo_of_own_words("try again", clock.monotonic())
+
+    asyncio.run(check())
+
+
+def test_a_repeat_discord_refused_keeps_the_time_he_really_said_it(monkeypatch):
+    import discord
+
+    clock, offset = _fake_clock(monkeypatch)
+
+    async def check():
+        refuse = [False]
+
+        async def play(audio):
+            if refuse[0]:
+                raise discord.ClientException("Not connected to voice.")
+            return True
+
+        s = make_session(playback=NS(play=play, stop=AsyncMock(), vc=NS(is_playing=lambda: False), source=None),
+                         respond=AsyncMock(side_effect=["Try again.", "Whatever you say, then.", "Try again."]))
+        s.active = True
+        await s.answer(1, "hello", s.generation, s.epochs[1])
+        offset[0] += 300
+        await s.answer(1, "again", s.generation, s.epochs[1])
+        refuse[0] = True
+        with contextlib.suppress(Exception):
+            await s.answer(1, "once more", s.generation, s.epochs[1])         # never played
+        assert not s.echo_of_own_words("try again", clock.monotonic())        # he said it five minutes ago
+
+    asyncio.run(check())
+
+
+def test_an_acknowledgement_counts_as_echo_only_just_after_it_played(monkeypatch):
+    clock, offset = _fake_clock(monkeypatch)
+
+    async def check():
+        s = make_session(respond=AsyncMock(return_value="Whatever you say, then."))
+        s.active = True
+        s.current_user = 1
+        assert await s._speak_interruption_acknowledgement(1, s.generation, s.epochs[1], clock.monotonic(),
+                                                           "Tch. Fine.")
+        assert s.echo_of_own_words("tch fine", clock.monotonic())             # just said: its echo
+        offset[0] += 300
+        await s.answer(1, "again", s.generation, s.epochs[1])                 # he says something else later
+        assert not s.echo_of_own_words("tch fine", clock.monotonic())         # someone saying it now is talking
+
+    asyncio.run(check())
+
+
+def test_a_question_from_someone_else_does_not_push_out_the_credential_warning():
+    """Busy answering Kit, Pearl says a password to him and Rook then asks him something: Rook's question used to take
+    the only waiting place, and the warning was never said."""
+    async def check():
+        said = []
+        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode())),
+                         synthesize=AsyncMock(side_effect=lambda uid, text: said.append(text) or b"a"))
+        s.participants = {1, 2, 3}
+        s.active = True
+        busy = asyncio.get_running_loop().create_future()
+        s.response_task = busy                                # answering Kit
+        worker = asyncio.create_task(s.transcribe_loop())
+        _hear(s, 2, CREDENTIAL + ", Scaramouche")             # Pearl
+        await asyncio.sleep(0.2)
+        _hear(s, 3, "what time is it, Scaramouche?")          # Rook, right after
+        await asyncio.sleep(0.6)
+        busy.set_result(None)                                 # Kit's reply ends
+        for _ in range(60):
+            await asyncio.sleep(0.05)
+            if "A reply." in said:
+                break
+        await _stop(s, worker)
+        assert " ".join(said[:-1]) == CREDENTIAL_WARNING      # the warning is said...
+        assert said[-1] == "A reply."                         # ...and Rook is still answered after it
+        s.respond.assert_awaited_once()
+        assert s.respond.await_args.args[0] == 3
+        assert not s.owed_warnings
+
+    asyncio.run(check())
+
+
+def test_an_owed_warning_goes_when_their_data_is_deleted():
+    async def check():
+        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode())))
+        s.active = True
+        s.response_task = asyncio.get_running_loop().create_future()
+        worker = asyncio.create_task(s.transcribe_loop())
+        _hear(s, 2, CREDENTIAL + ", Scaramouche")
+        await asyncio.sleep(0.3)
+        owed = s.owed_warnings[2]
+        s.forget_speaker(2)
+        await asyncio.wait({owed}, timeout=2)  # bounded: a warning left waiting never ends on its own
+        assert owed.cancelled() and not s.owed_warnings
+        await _stop(s, worker)
+
+    asyncio.run(check())
+
+
+def test_an_owed_warning_goes_when_the_call_stops():
+    async def check():
+        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode())))
+        s.active = True
+        s.response_task = asyncio.get_running_loop().create_future()
+        worker = asyncio.create_task(s.transcribe_loop())
+        _hear(s, 2, CREDENTIAL + ", Scaramouche")
+        await asyncio.sleep(0.3)
+        owed = s.owed_warnings[2]
+        await s.stop()
+        await asyncio.wait({owed}, timeout=2)  # bounded: a warning left waiting never ends on its own
+        assert owed.cancelled() and not s.owed_warnings
+        await _stop(s, worker)
+
+    asyncio.run(check())
+
+
+def test_he_owes_one_warning_however_often_it_is_said():
+    async def check():
+        said = []
+        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode())),
+                         synthesize=AsyncMock(side_effect=lambda uid, text: said.append(text) or b"a"))
+        s.active = True
+        busy = asyncio.get_running_loop().create_future()
+        s.response_task = busy                                # answering someone
+        worker = asyncio.create_task(s.transcribe_loop())
+        _hear(s, 2, CREDENTIAL + ", Scaramouche")
+        await asyncio.sleep(0.3)
+        _hear(s, 2, "my password is hunter3333, Scaramouche")
+        await asyncio.sleep(0.3)
+        busy.set_result(None)
+        for _ in range(40):
+            await asyncio.sleep(0.05)
+        await _stop(s, worker)
+        assert " ".join(said) == CREDENTIAL_WARNING           # said once, not once per line
+
+    asyncio.run(check())
+
+
+def test_a_warning_owed_during_a_long_reply_is_still_said_after_it(monkeypatch):
+    """Waiting as an answer does, the warning went stale 15 seconds after the credential was said, unsaid."""
+    clock, offset = _fake_clock(monkeypatch)
+
+    async def check():
+        said = []
+        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode())),
+                         synthesize=AsyncMock(side_effect=lambda uid, text: said.append(text) or b"a"))
+        s.active = True
+        busy = asyncio.get_running_loop().create_future()
+        s.response_task = busy                                # in the middle of a long story
+        worker = asyncio.create_task(s.transcribe_loop())
+        _hear(s, 2, CREDENTIAL + ", Scaramouche")
+        await asyncio.sleep(0.3)
+        assert 2 in s.owed_warnings
+        offset[0] += 60                                       # the story ends a minute later
+        busy.set_result(None)
+        for _ in range(40):
+            await asyncio.sleep(0.05)
+        await _stop(s, worker)
+        assert " ".join(said) == CREDENTIAL_WARNING
+
+    asyncio.run(check())

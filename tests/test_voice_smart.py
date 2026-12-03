@@ -648,3 +648,52 @@ def test_a_cooldown_is_not_over_until_it_is(tmp_path, monkeypatch):
     clock[0] = 1000.0 + 1800.1
     assert asyncio.run(memory.phrase_cooldown_remaining("channel:20", "food_comment", 1800)) == 0
     assert asyncio.run(memory.consume_phrase("channel:20", "food_comment", 1800))
+
+
+@pytest.mark.parametrize("message,query", [
+    # ASTRA's final review: their own details went out with the search
+    ("My appointment is at noon, what's the weather in Kyoto? Look it up.", "what's the weather in Kyoto"),
+    ("Look up tomorrow's weather, because my appointment is at noon.", "tomorrow's weather"),
+    ("What's my appointment time? The weather in Kyoto, look it up.", "The weather in Kyoto"),
+    ("Look up tomorrow's weather since my appointment is at noon", "tomorrow's weather"),
+    ("Look up tomorrow's weather, as I have an appointment at noon", "tomorrow's weather"),
+    ("what's the weather in Kyoto, my appointment is at noon, look it up", "what's the weather in Kyoto"),
+    ("Kyoto weather tomorrow. Look it up.", "Kyoto weather tomorrow"),
+    ("Look up tomorrow's weather, since the trip is on Friday.", "tomorrow's weather"),
+    ("Pearl is sick, what's the best medicine? Look it up.", "what's the best medicine"),   # not someone's health
+    ("Look up movies since 2020", "movies since 2020"),                    # a "since" of the query stays
+    ("Look up the cause of the war", "the cause of the war"),
+    ("The weather in Seattle, Washington, look it up", "The weather in Seattle, Washington"),
+    # not clear what "it" is: nothing is searched
+    ("What's the weather in Kyoto? My appointment is at noon. Look it up.", None),
+    ("My appointment is at noon. Look it up.", None),
+])
+def test_look_it_up_searches_the_subject_said_right_before_it(runtime, monkeypatch, message, query):
+    _, search = _enriched(runtime, monkeypatch, message, {"length": "long", "transcript": ""})
+    if query is None:
+        search.assert_not_awaited()
+    else:
+        search.assert_awaited_once_with(query)
+
+
+@pytest.mark.parametrize("message,unclear", [
+    ("My appointment is at noon. Look it up.", True),
+    ("Scaramouche, look it up", True),
+    ("What's my address? Don’t search that. Look it up.", True),
+    ("What's the population of Japan? Look it up.", False),       # clear: it searches
+    ("what's the weather today?", False),                         # not asked to look anything up
+    ("I'll look it up myself", False),
+])
+def test_he_asks_what_to_look_up_when_it_is_not_clear(runtime, message, unclear):
+    call = {"length": "short", "transcript": ""}
+    assert runtime._search_unclear(_request(runtime, message, call)) is unclear
+    assert not runtime._search_unclear(_request(runtime, message, None))       # text chat unchanged
+
+
+def test_an_unclear_look_it_up_reaches_him_as_a_question_to_ask(runtime, monkeypatch):
+    context, search = _enriched(runtime, monkeypatch, "My appointment is at noon. Look it up.",
+                                {"length": "short", "transcript": ""})
+    search.assert_not_awaited()
+    assert any("SEARCH_UNCLEAR" in item for item in context.fragments.factual)
+    context, _ = _enriched(runtime, monkeypatch, "What's the weather in Kyoto?", {"length": "short", "transcript": ""})
+    assert not any("SEARCH_UNCLEAR" in item for item in context.fragments.factual)   # nothing was asked to look up

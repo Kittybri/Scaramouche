@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import collections
+import contextlib
 from dataclasses import dataclass
 import json
 import logging
@@ -36,6 +38,42 @@ class PrivacyDeletionCoordinator:
         self.db_path = db_path
         self.stages = stages
         self.retention_seconds = max(86400, retention_days * 86400)
+        # A reply already being written when someone's deletion starts (a voice reply keeps generating after the
+        # call cancels it) used to save their message, mood and milestones back once it finished. Each deletion
+        # moves the person's epoch on; writes for a reply taken at an older epoch are refused.
+        self._epochs = collections.Counter()
+        self._deleting = collections.Counter()
+        self._writers = collections.Counter()
+        self.settle_seconds = 5.0
+
+    def write_epoch(self, user_id: int) -> int:
+        """Take this when a reply for the user starts; pass it to writes() when the reply saves anything."""
+        return self._epochs[user_id]
+
+    def deleting(self, user_id: int) -> bool:
+        return self._deleting[user_id] > 0
+
+    @contextlib.asynccontextmanager
+    async def writes(self, user_id: int, epoch: int | None = None):
+        """Wrap a reply's memory writes. Yields False, and nothing may be written, when a deletion of the user is
+        running or started after the reply did (epoch). A deletion waits for writes already under way to finish
+        before it deletes anything, so whatever is written here is deleted with the rest."""
+        epoch = self._epochs[user_id] if epoch is None else epoch
+        if self._deleting[user_id] or self._epochs[user_id] != epoch:
+            yield False
+            return
+        self._writers[user_id] += 1
+        try:
+            yield True
+        finally:
+            self._writers[user_id] -= 1
+            if self._writers[user_id] <= 0:
+                del self._writers[user_id]
+
+    async def _settle_writes(self, user_id: int) -> None:
+        deadline = time.monotonic() + self.settle_seconds
+        while self._writers[user_id] and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
 
     async def _connect(self):
         db = await aiosqlite.connect(self.db_path, timeout=15)
@@ -128,6 +166,17 @@ class PrivacyDeletionCoordinator:
             await db.close()
 
     async def run(self, user_id: int) -> DeletionResult:
+        self._epochs[user_id] += 1
+        self._deleting[user_id] += 1
+        try:
+            await self._settle_writes(user_id)
+            return await self._run(user_id)
+        finally:
+            self._deleting[user_id] -= 1
+            if self._deleting[user_id] <= 0:
+                del self._deleting[user_id]
+
+    async def _run(self, user_id: int) -> DeletionResult:
         request_id, completed = await self._load_or_create(user_id)
         for stage_name, operation in self.stages.items():
             if completed.get(stage_name) == "COMPLETE":

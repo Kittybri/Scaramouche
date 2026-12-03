@@ -51,6 +51,9 @@ class VoiceConversation:
         # through starting used to lose its cleanup path and leave the connection behind
         self.clients = {}
         self.features = None
+        # the bot's privacy deletion coordinator, once it exists: a reply still being made for someone whose data
+        # is deleted meanwhile must not write it back (see respond and remember below)
+        self.privacy = None
         self.lock = None
         self.greeting_tasks = {}
         self.arrivals_seen = {}
@@ -69,7 +72,7 @@ class VoiceConversation:
     async def close(self):
         if self.features:
             await self.features.close()
-        for gid in list(self.sessions):
+        for gid in list(dict.fromkeys([*self.sessions, *self.clients])):  # also connections without a session
             await self.leave(gid)
 
     async def leave(self, gid, *, announce=True):
@@ -81,6 +84,11 @@ class VoiceConversation:
         self.arrivals_seen.pop(gid, None)
         session = self.sessions.pop(gid, None)
         client = self.clients.pop(gid, None)
+        if not session and client is not None:
+            # connected, but the session was never made (its start was cancelled or failed before it)
+            with contextlib.suppress(Exception):
+                await client.disconnect(force=True)
+            return
         if session:
             # safe at every stage of starting: the receiver may not have taken the connection yet
             vc = getattr(getattr(session, "backend", None), "vc", None) or client
@@ -309,8 +317,15 @@ class VoiceConversation:
                                     f"Oh, {name}. I noticed.",
                                 ]
                             )
+                        submitted = time.monotonic()
                         if await session.submit(member.id, "", reply=random.choice(lines)):
-                            _welcome(session, member.id)
+                            # their short welcome opens once the greeting has been heard: a greeting that never
+                            # played used to open it anyway
+                            task = getattr(session, "response_task", None)
+                            if task is not None:
+                                await asyncio.wait({task}, timeout=60)  # leaves his reply running if this stops
+                            if getattr(session, "delivered_at", {}).get(member.id, 0) >= submitted:
+                                _welcome(session, member.id)
                         return
                     if time.monotonic() >= deadline:
                         return
@@ -525,8 +540,13 @@ class VoiceConversation:
                 await prepare_level_options()  # the one-time FFmpeg check, off the event loop
 
                 async def respond(uid, text, extra):
+                    privacy = self.privacy
+                    epoch = privacy.write_epoch(uid) if privacy else None
                     member = ctx.guild.get_member(uid)
                     if not member or uid not in session.participants:
+                        return ""
+                    if privacy and (privacy.deleting(uid) or await privacy.is_pending(uid)):
+                        # as in text chat: while their deletion is unfinished nothing new is made or saved for them
                         return ""
                     await self.mem.upsert_user(uid, str(member), member.display_name)
                     user = await self.mem.get_user(uid) or {}
@@ -554,6 +574,7 @@ class VoiceConversation:
                         is_dm=False,
                         defer_delivery=True,
                         **({"voice_call": voice_call} if voice_call else {}),
+                        **({"privacy_epoch": epoch} if privacy else {}),
                     )
 
                 async def synthesize(uid, text):
@@ -566,12 +587,20 @@ class VoiceConversation:
                     user = await self.mem.get_user(uid) or {}
                     return user.get("mood", 0)
 
-                async def remember(uid, text):
+                async def save_spoken(uid, text):
                     await self.mem.add_message(
                         uid, channel.id, "assistant", "[voice spoken] " + text
                     )
                     if self.on_spoken:
                         await self.on_spoken(uid, text)
+
+                async def remember(uid, text):
+                    if not self.privacy:
+                        await save_spoken(uid, text)
+                        return
+                    async with self.privacy.writes(uid) as may_write:
+                        if may_write:  # not while their deletion runs: what he just said to them is not saved
+                            await save_spoken(uid, text)
 
                 async def notify(category):
                     await channel.send(
@@ -619,6 +648,11 @@ class VoiceConversation:
                 if session.participants and session.focus not in session.participants:
                     session.focus, session.focus_until = next(iter(session.participants)), time.monotonic() + 90
                 await self.status(ctx)
+            except asyncio.CancelledError:
+                # cancelled halfway through starting (the command, or the bot shutting down): ordinary failures
+                # were cleaned up below, but a cancellation left the connection behind with no session to end it
+                await asyncio.shield(self.leave(ctx.guild.id, announce=False))
+                raise
             except Exception:
                 if session:
                     await self.leave(ctx.guild.id)

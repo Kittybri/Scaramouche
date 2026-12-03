@@ -128,32 +128,57 @@ _ASKS_FOR_HELP = re.compile(
 )
 
 
-# Asked to go on, not to stop: "please don't stop", "keep going", "go on" (not "go on a trip"), "carry on".
-_NOT_BEFORE = r"(?<!don't\s)(?<!dont\s)(?<!not\s)(?<!never\s)"  # "stop, don't keep going" asks him to stop
+# Asked to go on, as the whole of what was said: "please don't stop", "keep going", "go on", "take your time".
+# The words alone are not enough: "Scara, I can't go on like this" is distress and "Go ahead, what's your favorite
+# game?" a question, and both used to be ignored while he talked. Every part of the line must be one of these
+# (or a filler, his name, or "I'm listening" next to one), with no question and nothing that needs an answer.
+_GO_ON_OBJECT = (
+    r"(?:\s+(?:with\s+|telling\s+|reading\s+|explaining\s+)?(?:it|that|this|the|your)"
+    r"(?:\s+(?:story|tale|one|thing|part|bit|explanation|list))?)?"
+)
+_GO_ON_PHRASE = (
+    r"(?:(?:you\s+(?:can|may)|feel\s+free\s+to)\s+)?(?:"
+    r"(?:don'?t|do\s+not|never)\s+stop(?:\s+(?:now|yet|there|talking))?"
+    r"|keep\s+(?:on\s+)?(?:going|talking)|go\s+on|carry\s+on|continue|proceed|go\s+ahead"
+    r"|(?:there'?s\s+|there\s+is\s+)?no\s+(?:hurry|rush)|take\s+your\s+time"
+    r"|don'?t\s+(?:let\s+(?:me|us)\s+stop\s+you|mind\s+(?:me|us))"
+    r")" + _GO_ON_OBJECT
+)
+_GO_ON_FILLER = (
+    r"(?:oh|ok|okay|um|uh|hey|yeah|yes|yep|yup|no|nah|nope|sorry|oops|please|just|well|so|alright|right|sure"
+    r"|actually|now|and|but|haha|lol|mm|hmm|mhm|my\s+bad)"
+)
 _GO_ON = re.compile(
-    r"\b(?:don't|dont|do\s+not|never)\s+stop\b"
-    r"|" + _NOT_BEFORE + r"\bkeep\s+(?:going|talking)\b"
-    r"|" + _NOT_BEFORE + r"\bgo\s+on\b(?!\s+(?:a|an|the)\b)"
-    r"|" + _NOT_BEFORE + r"\bcarry\s+on\b|\bplease\s+continue\b|^\s*continue\b"
-    r"|\bno\s+(?:hurry|rush)\b|\btake\s+your\s+time\b|" + _NOT_BEFORE + r"\bgo\s+ahead\b",  # reassurance, too
-    re.I,
+    rf"(?:{_GO_ON_FILLER}\s+)*{_GO_ON_PHRASE}(?:\s+(?:and\s+)?{_GO_ON_PHRASE})*(?:\s+{_GO_ON_FILLER})*", re.I
+)
+_ONLY_FILLER = re.compile(rf"{_GO_ON_FILLER}(?:\s+{_GO_ON_FILLER})*", re.I)
+_LISTENING = re.compile(  # "keep going, I'm listening": only next to a request to go on
+    r"(?:i'?m|i\s+am|we'?re|we\s+are)\s+(?:still\s+)?(?:listening|all\s+ears|here)", re.I
 )
 # Said instead of answering a spoken credential (text chat refuses one the same way).
 CREDENTIAL_WARNING = "Keep credentials out of the call. If that was a real one, change it. I won't pass it on."
 
 
-_STOP_WORDS = re.compile(r"\b(?:stop|wait|enough|shush|shh|skip|be\s+quiet|shut\s+up|hold\s+on)\b", re.I)
+def _without_names(clause):
+    return " ".join(
+        word for word in re.findall(r"[a-z0-9']+", clause.lower())
+        if not any(names._word_is(word.replace("'", ""), bot) for bot in ("scaramouche", "wanderer"))
+    )
 
 
 def asks_to_go_on(text):
-    """Asked to go on, as the last clear instruction: "Go on. Actually, stop" asks him to stop."""
-    text = _plain_apostrophes(text)
-    go = list(_GO_ON.finditer(text))
-    if not go:
+    """The whole line asks him to go on: "Don't stop, keep going", "Sorry, go ahead", "No rush, take your time"."""
+    text = _plain_apostrophes(text or "")
+    if "?" in text or needs_full_answer(text):
         return False
-    inside = [(match.start(), match.end()) for match in go]  # the "stop" in "don't stop" is not a stop
-    stops = [m.start() for m in _STOP_WORDS.finditer(text) if not any(a <= m.start() < b for a, b in inside)]
-    return not stops or max(stops) < go[-1].start()
+    clauses = [_without_names(part) for part in re.split(r"[.,!;:…]+|\s[-–—]+\s", text)]
+    asked = False
+    for clause in filter(None, clauses):
+        if _GO_ON.fullmatch(clause):
+            asked = True
+        elif not (_ONLY_FILLER.fullmatch(clause) or _LISTENING.fullmatch(clause)):
+            return False  # something else was said too: "Go on. Actually, stop", "Keep going with your plan, it's bad"
+    return asked
 
 
 def discloses_credential(text):
@@ -378,6 +403,10 @@ class Session:
         # A newcomer he greeted may answer for a short while without the person he was talking with losing the
         # conversation: uid -> until when their lines count as addressed to him.
         self.welcome_until = {}
+        # uid -> the credential warning he still owes them, said once his current reply ends
+        self.owed_warnings = {}
+        # uid -> when he last finished saying something to them out loud (a greeting's welcome waits for it)
+        self.delivered_at = {}
         self.stt_failures, self.stt_failing_since = 0, 0.0
         self.leave_requested = False
         self.leave_task = None
@@ -404,10 +433,21 @@ class Session:
         self.reported_failures = set()
         self.recent_outputs = deque(maxlen=4)
         self.spoke_until = 0.0  # when the bot's last spoken line finished playing
+        # each remembered line's own (began, ended) playing time, ended None while it plays: one shared time made
+        # an old line "just said" again whenever he said anything else
+        self.said_at = {}
         self.feature_router = None
 
     def busy(self):
         return bool(self.response_task and not self.response_task.done())
+
+    def listener(self):
+        """Who he is speaking to right now: the person his current reply is for, else the person he is talking
+        with. Talking over him stops him only from them. While he answered a newcomer it used to be the person he
+        had been talking with before (whose words stopped him) instead of the newcomer (whose words did not)."""
+        if self.busy() and self.current_user is not None:
+            return self.current_user
+        return self.focus
 
     def clear_pending_response(self):
         task = self.pending_response_task
@@ -478,6 +518,7 @@ class Session:
                 self.feature_router.revoke(uid)
             self.user_interrupt.pop(uid, None)
             self.welcome_until.pop(uid, None)
+            self.delivered_at.pop(uid, None)
             if hasattr(self.backend, "revoke"):
                 self.backend.revoke(uid)
             self.forget_speaker(uid)
@@ -491,6 +532,9 @@ class Session:
         being transcribed during the deletion used to come back and be answered)."""
         if self.pending_response_user == uid:
             self.clear_pending_response()
+        owed = self.owed_warnings.pop(uid, None)
+        if owed and not owed.done():
+            owed.cancel()
         self.forget_lines(uid)
         self.epochs[uid] += 1
         self.segmenter.users.pop(uid, None)
@@ -522,6 +566,7 @@ class Session:
     def keep_attention(self, uid):
         """After he speaks to someone they keep his attention a while: the focus, or a greeted newcomer's window."""
         now = time.monotonic()
+        self.delivered_at[uid] = now  # a greeting's window opens only once it has been heard (integration.py)
         if self.focus == uid:
             self.focus_until = now + 90
         elif uid in self.welcome_until:
@@ -603,16 +648,32 @@ class Session:
         if not normalized:
             return False
         speaking_then = self.state == State.BOT_SPEAKING or started <= self.spoke_until
-        # An exact repeat counts while he speaks or just after; someone saying his words five minutes later is
+
+        def near(line):
+            # that line was playing when they began, or had just finished; a line without its own times is
+            # judged by the last line's
+            if line not in self.said_at:
+                return speaking_then or started <= self.spoke_until + ECHO_TAIL_S
+            ended = self.said_at[line][1]
+            return ended is None or started <= ended + ECHO_TAIL_S
+
+        # An exact repeat counts while he speaks it or just after; someone saying his words five minutes later is
         # talking, not his loudspeaker echo.
-        if normalized in self.recent_outputs and (speaking_then or started <= self.spoke_until + ECHO_TAIL_S):
+        if normalized in self.recent_outputs and near(normalized):
             return True
         heard = normalized.split()
         if len(heard) < 4 or not speaking_then:
             return False
-        said = " ".join(self.recent_outputs).split()
+        said = " ".join(line for line in self.recent_outputs if near(line)).split()
         matcher = SequenceMatcher(None, heard, said, autojunk=False)
         return sum(block.size for block in matcher.get_matching_blocks()) >= 0.8 * len(heard)
+
+    def remember_said(self, line, began, ended):
+        """A line of his own, kept a short while to recognize its echo, with when it played."""
+        self.recent_outputs.append(line)
+        self.said_at[line] = (began, ended)
+        for old in [key for key in self.said_at if key not in self.recent_outputs]:
+            del self.said_at[old]
 
     def leave_after_failure(self, category):
         """Hand a session that can no longer hear back to the integration, which leaves the channel and says so.
@@ -677,7 +738,7 @@ class Session:
         if uid not in self.participants or sustained < self.limits.barge_ms:
             return
         mode = self.user_interrupt.get(uid, self.interrupt_mode)
-        if mode == "NATURAL" and uid == self.focus:
+        if mode == "NATURAL" and uid == self.listener():
             await self.interrupt(uid, started)
 
     async def receive_loop(self):
@@ -826,7 +887,7 @@ class Session:
             mode = self.user_interrupt.get(uid, self.interrupt_mode)
             if mode == "KEYWORD":
                 keyword = is_interrupt_keyword(text, self.name) and (
-                    uid == self.focus or names_bot_in_opening(text, self.name)
+                    uid in (self.focus, self.listener()) or names_bot_in_opening(text, self.name)
                 )
                 # Talking over him with real words stops him too: only the person he is answering, only while he
                 # is voicing a reply (not while he is still thinking, so a follow-up does not cancel his answer).
@@ -834,7 +895,7 @@ class Session:
                 # "yeah"/"okay" are a listener's acknowledgements. It used to take one of a few exact words.
                 talked_over = (
                     not keyword
-                    and uid == self.focus
+                    and uid == self.listener()
                     and (self.state == State.BOT_SPEAKING or 0 < self.completed < self.total)
                     and talks_over(text)
                 )
@@ -924,14 +985,19 @@ class Session:
                 self.metrics["credentials_withheld"] += 1
                 self.decision("credential_withheld", uid)
                 if self.relevant(uid, text):
-                    # said after his current reply if he is busy (it used to be skipped)
+                    # said after his current reply if he is busy (it used to be skipped), in a place of its own: in
+                    # the one pending slot, a question someone asked next took its place. It waits however long
+                    # that reply runs (ended None): as a pending answer it went stale after 15 seconds, unsaid.
                     plan = {"reply": CREDENTIAL_WARNING}
-                    self.clear_pending_response()
                     if self.busy():
-                        self.pending_response_user = uid
-                        self.pending_response_task = asyncio.create_task(
-                            self.dispatch_response(uid, "", epoch, utterance.ended, plan)
-                        )
+                        owed = self.owed_warnings.get(uid)
+                        if not owed or owed.done():
+                            owed = asyncio.create_task(self.dispatch_response(uid, "", epoch, None, plan))
+                            self.owed_warnings[uid] = owed
+                            owed.add_done_callback(
+                                lambda done, uid=uid: self.owed_warnings.get(uid) is done
+                                and self.owed_warnings.pop(uid, None)
+                            )
                     else:
                         await self.dispatch_response(uid, "", epoch, utterance.ended, plan)
                 continue
@@ -979,12 +1045,14 @@ class Session:
                 await self.dispatch_response(uid, text, epoch, utterance.ended, plan)
 
     async def dispatch_response(self, uid, text, epoch, ended, plan):
+        """Answer once he is free. ended: when they stopped speaking, after which the answer goes stale; None for
+        a warning he owes, which never does."""
         try:
             while self.active and self.busy():
                 # asyncio.wait does not cancel playback when this pending turn
                 # is superseded/revoked. OFF mode therefore remains non-interrupting.
-                remaining = self.limits.stale_seconds - (time.monotonic() - ended)
-                if remaining <= 0:
+                remaining = None if ended is None else self.limits.stale_seconds - (time.monotonic() - ended)
+                if remaining is not None and remaining <= 0:
                     self.decision("discarded_before_response", uid)
                     return
                 await asyncio.wait({self.response_task}, timeout=remaining)
@@ -992,7 +1060,7 @@ class Session:
                 not self.active
                 or uid not in self.participants
                 or epoch != self.epochs[uid]
-                or time.monotonic() - ended > self.limits.stale_seconds
+                or ended is not None and time.monotonic() - ended > self.limits.stale_seconds
             ):
                 self.decision("discarded_before_response", uid)
                 return
@@ -1082,8 +1150,8 @@ class Session:
         self.metrics["interrupt_ack_playback_completed"] += 1
         self.metrics["spoken_chunks"] += 1
         self.decision("playback_completed", uid)
-        self.recent_outputs.append(re.sub(r"\W+", " ", line.lower()).strip())
         self.spoke_until = time.monotonic()
+        self.remember_said(re.sub(r"\W+", " ", line.lower()).strip(), self.spoke_until, self.spoke_until)
         self.note_line(None, line)
         self.keep_attention(uid)
         await self.remember(uid, line)
@@ -1258,18 +1326,32 @@ class Session:
                         (time.monotonic() - start) * 1000
                     )
                 said = re.sub(r"\W+", " ", part.lower()).strip()
-                self.recent_outputs.append(said)  # before playback: his echo can arrive while he speaks
+                before = self.said_at.get(said)
+                began = time.monotonic()
+                self.remember_said(said, began, None)  # before playback: his echo can arrive while he speaks
                 self.last_spoken = part
+                played = True
                 try:
                     if reply_override is not None:
                         delivered = await asyncio.wait_for(self.playback.play(audio), 12)
                     else:
                         delivered = await self.playback.play(audio)
-                except RuntimeError:
-                    # playback never started, so this line can never come back as his echo
+                except asyncio.TimeoutError:
+                    raise  # it was playing: its echo may still come
+                except Exception:
+                    # playback never started (no audio, or Discord refused it), so this line can never come back as
+                    # his echo; only "playback unavailable" used to be caught
+                    played = False
                     with contextlib.suppress(ValueError):
                         self.recent_outputs.remove(said)
+                    if before is None:
+                        self.said_at.pop(said, None)
+                    else:
+                        self.said_at[said] = before
                     raise
+                finally:
+                    if played:  # also when it was cut short
+                        self.said_at[said] = (began, time.monotonic())
                 audio = None
                 self.spoke_until = time.monotonic()
                 if not delivered or not self.current(generation, uid, epoch):
@@ -1370,6 +1452,10 @@ class Session:
     async def stop(self):
         self.active = False
         self.call_log.clear()
+        self.delivered_at.clear()
+        for owed in self.owed_warnings.values():
+            owed.cancel()
+        self.owed_warnings.clear()
         leave_task = self.leave_task
         if leave_task and leave_task is not asyncio.current_task():
             leave_task.cancel()
@@ -1393,6 +1479,7 @@ class Session:
         self.interruption = None
         self.events.clear()
         self.recent_outputs.clear()
+        self.said_at.clear()
         self.state = State.IDLE
 
     def status(self):

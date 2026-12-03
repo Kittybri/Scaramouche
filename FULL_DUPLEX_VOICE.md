@@ -75,15 +75,18 @@ a bounded in-character greeting when the
 bot is free. A greeting waits up to 20 seconds for a free playback slot. Every
 greeting says the human's display name; a return during the
 same bot session uses a distinct rejoin line (about half of arrivals get no greeting). A newcomer he greeted may
-answer for 30 seconds without saying his name, while the person he was already talking with keeps the
-conversation; if he answers the newcomer, both stay in it. With nobody else talking to him, the newcomer gets his
-attention on arrival, as before. Bots are never included.
+answer for 30 seconds from when his greeting finished playing (a greeting that never played opens no such window,
+and the greeting itself does not lengthen it) without saying his name, while the person he was already talking
+with keeps the conversation; if he answers the newcomer, both stay in it. With nobody else talking to him, the
+newcomer gets his attention on arrival, as before. Bots are never included.
 When a full call loses someone, a person already waiting in the channel is heard from then on. Leaving the
 channel immediately removes the human from the live routing set and drops only their own queued audio (a mute or
 a move in another room changes nothing here); rejoining includes them again automatically. A join request from
-text must be put to him ("Scara, join voice chat", or the bare "Scara, voice chat?" as the whole message); a remark
-("Scara, voice chat ended", "Scara, your voice chat was fun yesterday"), a refusal ("Scara, no voice chat
-please") or a statement about themselves ("I can't join voice chat") is not one. Asked from outside voice, he picks only a room the person asking could join themselves.
+text must be put to him and ask him to come in, as the whole message ("Scara, join voice chat", "Scara, can you join
+voice chat?", "Scara, join us in vc please", or the bare "Scara, voice chat?"); someone else joining ("Scara, can
+Pearl join voice chat?", "Scara, I asked Pearl to join the call"), a remark ("Scara, voice chat ended", "Scara,
+your voice chat was fun yesterday"), a refusal ("Scara, no voice chat please", "Scara, nobody wants you to join
+voice chat") or a statement about themselves ("I can't join voice chat") is not one. Asked from outside voice, he picks only a room the person asking could join themselves.
 The bounded participant limit remains enforced. `!voice on/off` controls voice-note
 output when there is no live session; during a live session, `!voice off` is a
 legacy alias that ends the whole session, not a per-person setting.
@@ -98,8 +101,8 @@ legacy alias that ends the whole session, not a per-person setting.
 | `!voice mode direct_only` | Optional strict mode requiring the bot's spoken name |
 | `!voice mode conversation` | Default: answer the focused participant for 90 seconds after playback; explicit partner addressing clears focus |
 | `!voice mode active_room` | Answer any eligible human in the active room; never bots or people outside it |
-| `!voice interrupt keyword` | Default: focused speaker + clear interruption phrase, or real words said over a reply being voiced (not noise, echo, "okay"/"yeah", or a request to go on such as "please don't stop", "keep going", "no hurry" or "go ahead", which is not a new question to answer afterwards either; the last clear instruction counts, so "stop, don't keep going" and "go on. Actually, stop" stop him; "no" is a stop word only when it opens the line) |
-| `!voice interrupt natural` | Focused participant's sustained speech can stop output |
+| `!voice interrupt keyword` | Default: a clear interruption phrase from the focused speaker or the person he is answering, or real words said over a reply being voiced by the person it is for (while he answers a newcomer, the newcomer; not noise, echo, "okay"/"yeah", or a request to go on such as "please don't stop", "keep going", "no hurry" or "sorry, go ahead", which is not a new question to answer afterwards either; it counts only as the whole line, so "Scara, I can't go on like this", "Go ahead, what's your favorite game?", "stop, don't keep going" and "go on. Actually, stop" are real words; "no" is a stop word only when it opens the line) |
+| `!voice interrupt natural` | Sustained speech from the person he is answering (else the focused participant) can stop output |
 | `!voice interrupt off` | Finish current output before handling another turn |
 | `!voice interrupt me natural` | Override your own session interruption preference |
 | `!voice status` / `session status` | State, targeting, active-human count and receive evidence |
@@ -112,7 +115,9 @@ to stop sending their own audio, or ask the bot to leave in text to end the whol
 Ordinary `!voice some text`, `!speak` and `!say` still use existing voice-note behavior.
 Session participation resets on stop, channel move/deletion, or disconnect.
 Starting a new session includes humans currently in the VC automatically. No background process
-automatically joins a voice channel after a disconnected session.
+automatically joins a voice channel after a disconnected session. A start that is cancelled after connecting but
+before its session exists (the command, or the bot shutting down) disconnects again, and leave/shutdown also
+disconnect any connection that never got a session.
 An MLS epoch/transport-key update on an otherwise intact connection is handled by
 the receive adapter. A broken receiver is stopped, not silently restarted.
 
@@ -173,10 +178,13 @@ appearing twice) in place of the text channel's history, and the voice rules las
 answers. It searches the web only when someone asks him to look something up ("search the weather", "can you
 google Kyoto", "What's the population of Japan? Look it up."; not "don't search", "I'll look it up myself" or "I
 look up to you"), and only what they asked him to look up goes to the search provider, never a part they ruled out;
-for "look it up", only what came just before it (the earlier part of the same sentence, as in "What's the score,
-look it up", else the sentence before, a question if there is one), and a query stops at a remark of their own
-("tomorrow's weather, my appointment is at noon") but not inside a number or a name ("3.5 miles", "Seattle,
-Washington").
+for "look it up", only the subject said right before it: the earlier part of the same sentence ("What's the score,
+look it up"), else the sentence just before it, and of either only the clause nearest the request that is not a
+remark about themselves ("My appointment is at noon, what's the weather in Kyoto? Look it up." looks up only the
+weather). When that is not clear ("Look it up." on its own, a remark about themselves just before it, or something
+they ruled out), nothing is searched and he asks what they want looked up instead of guessing. A query stops at a
+remark or a reason of their own ("tomorrow's weather, my appointment is at noon", "tomorrow's weather because I'm
+going out") but not inside a number or a name ("3.5 miles", "Seattle, Washington").
 Before text-to-speech, links (a Markdown link keeps its text), mentions, markdown, numbered-list markers and
 bullets and emoji are removed, "2 * 3" is read as "2 times 3", and the reply is cut within 300 characters (short),
 600 (a few sentences) or 1400 (a story): at the last whole sentence that fits, else the last clause break, else a
@@ -208,17 +216,25 @@ spoken; what he says then is part of the call and of his history with the person
 he says, so later replies can see it in his own words. STT receives speech from humans in the active
 VC to decide whether it addresses the bot; this is not on-device transcription.
 Already-transmitted provider requests cannot be recalled after a session ends. User input
-already accepted for generation may finish existing memory updates, but unsaid
-assistant drafts are not recorded as delivered. Provider retention policies remain
+already accepted for generation may finish existing memory updates (unless that person's data is deleted
+meanwhile, below), but unsaid assistant drafts are not recorded as delivered. Provider retention policies remain
 separate from local deletion. Do not speak credentials to the bot: as in text chat, a line that discloses one
 ("my password is ...", an API key) is never sent to the reply model, kept in the call transcript or given to a
-feature; if it was said to him, he says so instead of answering (after his current reply, if he is busy).
+feature; if it was said to him, he says so instead of answering (after his current reply, if he is busy, however
+long that reply runs and even when someone else asks him something meanwhile; that question is answered after the
+warning).
 Privacy deletion and `!forget` also remove that person's lines from any live call transcript, and drop speech of
-theirs still queued or being transcribed, so it cannot come back after the deletion.
+theirs still queued or being transcribed, and a warning he still owed them, so it cannot come back after the
+deletion. A reply that was already being made for them when their deletion started (a voice reply keeps being
+generated after the call cancels it) saves nothing of theirs afterwards: not their message, mood or milestones,
+and not what he says to them; this holds for text replies too. The deletion waits up to 5 seconds for a save
+already under way, so that it is deleted with the rest, and while it runs (or is left unfinished) nothing new is
+made for them in the call.
 
 Self/other-bot identity filtering prevents bot-to-bot STT loops. A small exact-text
-echo guard also rejects repeated output while he speaks or within 3 seconds after (someone saying his words later
-is talking, not echo), and never a line whose playback did not start. It is not full acoustic echo cancellation;
+echo guard also rejects repeated output while that line plays or within 3 seconds after it ended (someone saying
+his words later is talking, not echo, also once he has said something else since), never a line whose playback did
+not start (including one Discord refused to play), and a line cut short for 3 seconds from when it stopped. It is not full acoustic echo cancellation;
 use headphones, particularly when both bots are present. Deliberate duo sessions
 remain under their existing orchestration. Lullaby will not autojoin an occupied
 bot connection. Soundboard playback does not terminate receive.

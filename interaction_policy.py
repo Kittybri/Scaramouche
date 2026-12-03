@@ -55,6 +55,7 @@ class InteractionContext:
     joke_eligible: bool = True
     media: bool = False
     prior_last_active: float = 0.0
+    privacy_epoch: int | None = None  # their deletion epoch when the message arrived (privacy_deletion.py)
     session_owner: str = ""
     session: dict | None = None
     user: dict = field(default_factory=dict)
