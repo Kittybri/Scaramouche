@@ -41,6 +41,18 @@ def mentions_as_names(message, text, name, partner_id=0):
     return text
 
 
+_BARE_INVITATION = re.compile(
+    r"(?:(?:hey|ok|okay|so)\s+)?(?:please\s+)?(?:voice|vc)(?:\s+(?:voice|vc))*(?:\s+(?:the\s+)?(?:channel|chat|cahat|call))?"
+    r"(?:\s+(?:please|pls|now|time))?\s*[?!.]*"  # "voice voice channel": speech-to-text stutters
+)
+
+
+def _without_names(text, aliases):
+    for alias in aliases:
+        text = re.sub(r"\b" + re.escape(alias) + r"\b", " ", text)
+    return " ".join(re.sub(r"[,:;]", " ", text).split())
+
+
 def join_intent(text, name, in_voice=False):
     """Require a short direct request naming exactly this character.
 
@@ -60,10 +72,9 @@ def join_intent(text, name, in_voice=False):
         return False
     return bool(
         re.search(r"\b(?:join|hop|come|connect|enter|get into|start)\b.{0,65}\b(?:voice|vc)\b", text)
-        # a bare "Scara, voice chat?" is a request; "Scara, your voice chat was fun yesterday" is a remark about it
-        or len(text.split()) <= 5
-        and not re.search(r"\b(?:your|my|our|their|his|her|was|were|yesterday|earlier|last)\b", text)
-        and re.search(r"\b(?:voice|vc)\b.{0,15}\b(?:channel|chat|cahat|call)\b", text)
+        # a bare "Scara, voice chat?" is a whole invitation; "Scara, voice chat ended." or "Scara, your voice chat was
+        # fun yesterday" is a remark about it
+        or bool(_BARE_INVITATION.fullmatch(_without_names(text, self_names)))
         or in_voice and re.search(r"\b(?:join|hop in|hop on|connect to)\b.{0,12}\b(?:channel|call)\b", text)
     )
 

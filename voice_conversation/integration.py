@@ -14,7 +14,7 @@ import time
 import discord
 
 from .receive import ReceiveBackend
-from .session import Playback, Session
+from .session import Playback, Session, prepare_level_options
 from .speech import GroqSTT, Limits
 
 
@@ -24,12 +24,12 @@ def _someone_speaking(session):
     return bool(speaking()) if callable(speaking) else bool(session.segmenter.users)
 
 
-def _welcome(session, uid):
-    """A greeted newcomer (Session.welcome: they may answer without taking over the conversation); a minimal
+def _welcome(session, uid, greeted=True):
+    """A newcomer (Session.welcome: they may answer without taking over the conversation); a minimal
     session object just gives them the focus, as before."""
     welcome = getattr(session, "welcome", None)
     if welcome:
-        welcome(uid)
+        welcome(uid, greeted=greeted)
     else:
         session.focus, session.focus_until = uid, time.monotonic() + 90
 
@@ -47,6 +47,9 @@ class VoiceConversation:
         self.stt_backup_keys = tuple(key for key in stt_backup_keys if key)
         self.on_spoken = on_spoken
         self.sessions = {}
+        # voice connections held from the moment they are made until leave(): a session that failed halfway
+        # through starting used to lose its cleanup path and leave the connection behind
+        self.clients = {}
         self.features = None
         self.lock = None
         self.greeting_tasks = {}
@@ -77,12 +80,19 @@ class VoiceConversation:
             await asyncio.gather(*tasks, return_exceptions=True)
         self.arrivals_seen.pop(gid, None)
         session = self.sessions.pop(gid, None)
+        client = self.clients.pop(gid, None)
         if session:
-            channel = session.backend.vc.channel
-            await session.stop()
-            with contextlib.suppress(Exception):
-                await session.backend.vc.disconnect(force=True)
-            if announce:
+            # safe at every stage of starting: the receiver may not have taken the connection yet
+            vc = getattr(getattr(session, "backend", None), "vc", None) or client
+            channel = getattr(vc, "channel", None)
+            try:
+                with contextlib.suppress(Exception):  # a half-started session may fail to stop cleanly
+                    await session.stop()
+            finally:
+                if vc is not None:
+                    with contextlib.suppress(Exception):
+                        await vc.disconnect(force=True)
+            if announce and channel is not None:
                 with contextlib.suppress(Exception):
                     await channel.send(
                         "Live voice ended. Listening and temporary audio buffers cleared.",
@@ -175,7 +185,7 @@ class VoiceConversation:
             and getattr(before.channel, "id", None) != session.channel_id
         ):
             if await self.enroll(session, member, announce=True):
-                _welcome(session, member.id)
+                _welcome(session, member.id, greeted=False)  # a window only once his greeting is delivered
                 self.queue_greeting(session, member)
 
     async def fill_open_places(self, session, guild):
@@ -511,6 +521,8 @@ class VoiceConversation:
             try:
                 client_class = backend.client_class()
                 vc = await channel.connect(cls=client_class, self_deaf=False)
+                self.clients[ctx.guild.id] = vc
+                await prepare_level_options()  # the one-time FFmpeg check, off the event loop
 
                 async def respond(uid, text, extra):
                     member = ctx.guild.get_member(uid)
@@ -611,6 +623,7 @@ class VoiceConversation:
                 if session:
                     await self.leave(ctx.guild.id)
                 elif vc:
+                    self.clients.pop(ctx.guild.id, None)
                     await vc.disconnect(force=True)
                 await self.send(
                     ctx,

@@ -1962,7 +1962,8 @@ _VOICE_ASK = (
     r"(?:(?:can|could|would|will)\s+you\s+(?:please\s+|quickly\s+|just\s+)?|please\s+|go\s+(?:and\s+)?)?"
 )
 _VOICE_SEARCH_FOR = re.compile(
-    _VOICE_ASK + r"(?:search(?:\s+(?:the\s+web|online|google|up))?(?:\s+for)?|look\s+up|google|check\s+online\s+for"
+    _VOICE_ASK + r"(?:search(?:\s+(?:the\s+web|online|google|up))?(?:\s+for)?|look\s+up(?!\s+(?:to|at|from|and)\b)"
+    r"|google|check\s+online\s+for"
     r"|find\s+(?:out\s+)?online)\s+(?P<query>\S.*)$",
     re.I,
 )
@@ -1972,22 +1973,28 @@ _VOICE_LOOK_IT_UP = re.compile(
     re.I,
 )
 _VOICE_REFUSED = re.compile(r"\b(?:don't|dont|do\s+not|never|no\s+need|not)\b", re.I)
-# Where a query stops: at whatever they rule out ("Kyoto restaurants, but don't look up my address").
+# Where a query stops: at whatever they rule out ("Kyoto restaurants, but don't look up my address"), and at a
+# separate remark of their own ("tomorrow's weather, my appointment is at noon"); not inside a name ("Seattle,
+# Washington").
 _QUERY_STOP = re.compile(
     r",?\s*\b(?:but|except|although|though)\b|,?\s*\band\s+(?=(?:don't|dont|do\s+not|not|never)\b)"
-    r"|,\s*(?=(?:don't|dont|do\s+not|not|never|no)\b)",
+    r"|,\s*(?=(?:don't|dont|do\s+not|not|never|no)\b)"
+    r"|,\s*(?=(?:my|i|i'm|i'll|i've|i'd|we|we're|our|it's|that's|there's|he|she|they|also|btw)\b)",
     re.I,
 )
+# A sentence ends at . ! ? ; followed by a space or the end: not inside "3.5 miles", not after a title.
+_SENTENCE_BREAK = re.compile(r"((?<!\bMr)(?<!\bMrs)(?<!\bMs)(?<!\bDr)(?<!\bSt)[.!?;]+)(?=\s|$)", re.I)
+_NAMES_AND_FILLERS = re.compile(r"\b(?:hey|hi|ok|okay|so|and|but|please|just|scaramouche|scara|wanderer)\b", re.I)
 _QUERY_END = re.compile(r"(?:\s+(?:for\s+me|please|real\s+quick|quickly|online|on\s+google))+$", re.I)
 
 
 def _voice_search_query(text: str) -> str:
     """What to look up for a request said aloud: only the part they asked for ("" when they asked for nothing)."""
     text = (text or "").replace("’", "'").replace("‘", "'")
-    parts = re.split(r"([.!?;]+)", text)
+    parts = _SENTENCE_BREAK.split(text)
     sentences = [(parts[i].strip(), "?" in (parts[i + 1] if i + 1 < len(parts) else ""))
                  for i in range(0, len(parts), 2) if parts[i].strip()]
-    requests, refer_back, first_request = set(), False, None
+    requests, refer_back, first_request, lead = set(), False, None, ""
     for index, (sentence, _) in enumerate(sentences):
         starts = [0] + [m.end() for m in re.finditer(r",\s*", sentence)]   # a request may follow "Hey Scaramouche,"
         for start in starts:
@@ -2002,17 +2009,22 @@ def _voice_search_query(text: str) -> str:
                 break
             if _VOICE_LOOK_IT_UP.match(clause):
                 requests.add(index)
+                if first_request is None:
+                    # "What's the score, look it up": what came before it in the same sentence
+                    lead = sentence[:start].strip(" ,")
                 refer_back, first_request = True, index if first_request is None else first_request
                 break
     if not refer_back:
         return ""
     others = [sentence for index, (sentence, _) in enumerate(sentences) if index not in requests]
-    if any(_VOICE_REFUSED.search(sentence) for sentence in others):
+    if any(_VOICE_REFUSED.search(sentence) for sentence in others + [lead]):
         return ""  # "it" could be the very thing they ruled out ("Don't search that. Look it up.")
     # "Look it up": "it" is what they said just before, a question if there is one; never everything else they said
     # ("My appointment is at noon. What's the weather in Kyoto? Look it up." searches only the weather).
     before = [(sentence, question) for index, (sentence, question) in enumerate(sentences)
               if index < first_request and index not in requests]
+    if _NAMES_AND_FILLERS.sub("", lead).strip(" ,"):  # not just "Scaramouche, look it up"
+        before.append((lead, sentences[first_request][1]))
     questions = [sentence for sentence, question in before if question]
     return questions[-1] if questions else (before[-1][0] if before else "")
 

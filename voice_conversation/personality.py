@@ -74,7 +74,15 @@ def safe_parody(text):
     allowed = set(
         "guys maybe we you they should could can will fight the boss first second now later next again attack heal dodge run wait team game quest puzzle strategy hat hats this that is was a an good bad great terrible silly funny joke best worst plan use try our their your and or but not yes no please just really very too so then here there win lose level shield sword magic".split()
     )
-    return all(word in allowed for word in re.findall(r"[a-z']+", text.lower()))
+    # Every word counts, in any script ("今日は晴れです" has no English words and used to pass), and something in it
+    # must be about the game, not only function words ("yes please").
+    found = re.findall(r"\w+(?:'\w+)?", text.lower())
+    return bool(found) and all(word in allowed for word in found) and any(word in _GAME_WORDS for word in found)
+
+
+_GAME_WORDS = frozenset(
+    "fight boss attack heal dodge run team game quest puzzle strategy win lose level shield sword magic".split()
+)
 
 
 def parody(name, text):

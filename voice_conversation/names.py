@@ -69,9 +69,10 @@ def _word_is(word: str, bot: str, *, joined: bool = False) -> bool:
 def _name_span(tokens: list[str], bot: str, *, opening: bool) -> int:
     """How many leading tokens spell ``bot``'s name (a split name like "scara mouche" uses two); 0 if none."""
     spec = _spec(bot)
-    for width in (1, 2, 3):
+    # the longest spelling first: "scara mouche" is one name, not "scara" and a stray "mouche"
+    for width in (3, 2, 1):
         if len(tokens) < width:
-            break
+            continue
         if _word_is("".join(tokens[:width]), bot, joined=width > 1):
             return width
     if opening and tokens and tokens[0] in spec["opening_only"]:

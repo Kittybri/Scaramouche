@@ -74,6 +74,7 @@ class ReceiveBackend:
         self.failed = False
         self.active = False
         self.vc = None
+        self.listening = False  # listen() was called: from then on a reader that is not listening has stopped
 
     def allows(self, member):
         return self.active and eligible(
@@ -257,6 +258,7 @@ class ReceiveBackend:
             voice_client.listen(
                 Sink(), after=lambda error: setattr(self, "failed", bool(error) or self.active)
             )
+            self.listening = True
             # Discord needs our SSRC/speaking state registered even when this
             # session only receives. Otherwise a fresh connection can receive
             # control traffic forever, until its first outbound playback.
@@ -273,6 +275,9 @@ class ReceiveBackend:
             and self.vc
             and not getattr(self.vc, "is_connected", lambda: True)()
         ):
+            return True
+        # a reader that stopped without a word: no packets ever arrive, so the packet watchdog never fires
+        if self.active and self.listening and self.vc and not self.vc.is_listening():
             return True
         return self.failed or bool(
             self.first_packet
@@ -297,6 +302,7 @@ class ReceiveBackend:
 
     async def stop(self):
         self.active = False
+        self.listening = False
         if self.vc and self.vc.is_listening():
             self.vc._reader.packet_router.destroy_all_decoders()
             self.vc.stop_listening()

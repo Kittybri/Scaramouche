@@ -2,6 +2,7 @@
 another room cannot disturb the call, he joins only when asked, and he hears whole answers and whole requests."""
 
 import asyncio
+import contextlib
 import inspect
 import time
 from types import SimpleNamespace as NS
@@ -217,7 +218,8 @@ def test_joining_the_call_does_not_take_the_conversation(monkeypatch):
         newcomer = NS(id=2, bot=False, guild=ctx.guild)
         try:
             await service.voice_state(newcomer, NS(channel=None), NS(channel=channel))
-            assert s.focus == 1 and 2 in s.welcome_until
+            assert s.focus == 1                              # Kit keeps the conversation
+            assert 2 not in s.welcome_until                  # no window before a greeting is actually delivered
             service.queue_greeting.assert_called_once_with(s, newcomer)
         finally:
             service.sessions.clear()
@@ -227,19 +229,24 @@ def test_joining_the_call_does_not_take_the_conversation(monkeypatch):
 
 
 # ── "don't stop" keeps him going ─────────────────────────────────────────────
-@pytest.mark.parametrize("line,stops", [
-    ("Please don't stop telling that story", False),
-    ("Don’t stop, keep going", False),
-    ("go on", False),
-    ("stop", True),
-    ("Stop, don't keep going", True),                        # "keep going" refused is no request to go on
-    ("Scaramouche, stop talking", True),
-    ("wait", True),
+@pytest.mark.parametrize("line,stops,go_on", [
+    ("Please don't stop telling that story", False, True),
+    ("Don’t stop, keep going", False, True),
+    ("go on", False, True),
+    ("There is no hurry", False, True),                      # reassurance is a request to go on too
+    ("stop", True, False),
+    ("Stop, don't keep going", True, False),                 # "keep going" refused is no request to go on
+    ("Go on. Actually, stop", True, False),                  # the last instruction counts
+    ("I have no idea", False, False),                        # "no" in passing is not "No!"
+    ("No, wait", True, False),
+    ("Scaramouche, no", True, False),
+    ("Scaramouche, stop talking", True, False),
+    ("wait", True, False),
 ])
-def test_asking_him_to_go_on_does_not_stop_him(line, stops):
+def test_asking_him_to_go_on_does_not_stop_him(line, stops, go_on):
     assert is_interrupt_keyword(line, "scaramouche") is stops
-    if not stops:
-        assert not talks_over(line)
+    if go_on:
+        assert not talks_over(line)                          # not "talking over him" either
 
 
 def test_the_listener_keeps_him_talking_when_asked_to():
@@ -404,3 +411,179 @@ def test_the_credential_warning_waits_its_turn_instead_of_being_skipped():
         s.respond.assert_not_awaited()
 
     asyncio.run(check())
+
+
+# ── ASTRA's full findings (first audit 9-17 and the 4d687ea review) ──────────
+@pytest.mark.parametrize("text,joins", [
+    ("Scara, no voice chat please.", False),
+    ("Scara, voice chat ended.", False),
+    ("Scara, I can't join voice chat.", False),
+    ("Scara, voice chat?", True),
+    ("Scara, join voice chat.", True),
+])
+def test_only_an_invitation_makes_him_join(text, joins):
+    from voice_commands import VoiceCommands
+
+    async def check():
+        service = NS(name="scaramouche", partner_id=0, sessions={}, command=AsyncMock(), stt_key="", bot=NS())
+        handler = VoiceCommands(service)
+        message = NS(guild=NS(id=5), author=NS(bot=False, voice=NS(channel=NS(id=10))), content=text,
+                     attachments=[], mentions=[], reply=AsyncMock())
+        await handler.maybe_join(message, NS())
+        assert service.command.await_count == int(joins)
+
+    asyncio.run(check())
+
+
+def test_deletion_cancels_a_pending_answer_and_hears_what_comes_next():
+    async def check():
+        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode())))
+        s.active = True
+        service = _service()
+        service.sessions[5] = s
+        busy = asyncio.get_running_loop().create_future()
+        s.response_task = busy                               # answering someone else
+        worker = asyncio.create_task(s.transcribe_loop())
+        _hear(s, 1, "what was my secret again, Scaramouche")  # waits as a pending answer
+        await asyncio.sleep(0.2)
+        assert s.pending_response_user == 1
+        await service.forget_call_lines(1)
+        assert s.pending_response_task is None               # the old turn is gone
+        busy.set_result(None)
+        _hear(s, 1, "Scaramouche, hello again")              # after the deletion: heard as usual
+        await asyncio.sleep(0.5)
+        await _stop(s, worker)
+        assert [call.args[1] for call in s.respond.await_args_list] == ["Scaramouche, hello again"]
+
+    asyncio.run(check())
+
+
+def test_a_reader_that_stops_without_a_word_is_noticed_but_a_quiet_room_is_fine():
+    pytest.importorskip("discord.ext.voice_recv")
+    from voice_conversation.receive import ReceiveBackend
+
+    async def check():
+        listening = [True]
+        vc = NS(listen=Mock(), stop_listening=Mock(), is_listening=lambda: listening[0],
+                _reader=NS(packet_router=NS(destroy_all_decoders=Mock())), ws=NS(speak=AsyncMock()))
+        backend = ReceiveBackend(lambda: {1})
+        await backend.start(vc)
+        assert not backend.unhealthy()                       # a quiet room with a working reader is healthy
+        listening[0] = False                                 # the reader stopped and never said so
+        assert backend.unhealthy()
+
+    asyncio.run(check())
+
+
+def test_a_line_that_never_played_is_not_taken_for_echo():
+    async def check():
+        playback = NS(play=AsyncMock(side_effect=RuntimeError("playback_unavailable")), stop=AsyncMock(),
+                      vc=NS(is_playing=lambda: False), source=None)
+        s = make_session(playback=playback, respond=AsyncMock(return_value="Try again."))
+        s.active = True
+        with contextlib.suppress(Exception):
+            await s.answer(1, "hello", s.generation, s.epochs[1])
+        assert "try again" not in s.recent_outputs
+
+    asyncio.run(check())
+
+
+def test_a_dropped_turn_leaves_him_listening():
+    async def check():
+        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode())))
+        s.active = True
+        worker = asyncio.create_task(s.transcribe_loop())
+        _hear(s, 1, "yeah")                                  # a listener's acknowledgement, not a turn
+        await asyncio.sleep(0.3)
+        assert s.state == session_module.State.LISTENING     # not stuck showing TRANSCRIBING
+        await _stop(s, worker)
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("text,quoted", [
+    ("今日は晴れです", False),                               # no game words at all
+    ("we should attack the boss", True),
+    ("we should attack 今日は", False),                        # every word must be game talk
+    ("yes please", False),                                   # allowed words, but nothing about the game
+])
+def test_mockingbird_only_quotes_game_talk(text, quoted):
+    from voice_conversation.personality import safe_parody
+
+    assert safe_parody(text) is quoted
+
+
+def test_leaving_a_half_started_session_still_cleans_up():
+    async def check():
+        service = _service()
+        vc = NS(disconnect=AsyncMock(), channel=NS(send=AsyncMock()))
+        s = make_session()
+        s.backend.vc = None                                  # the receiver has not taken the connection yet
+        s.stop = AsyncMock()
+        service.sessions[5] = s
+        service.clients[5] = vc                              # held from the moment it was made
+        await service.leave(5)
+        s.stop.assert_awaited_once()
+        vc.disconnect.assert_awaited_once()
+        assert 5 not in service.clients
+
+    asyncio.run(check())
+
+
+def test_a_failed_start_disconnects_exactly_once(monkeypatch):
+    from test_voice_integration import setup
+    from voice_conversation.integration import ReceiveBackend
+
+    async def check():
+        service, ctx, channel = setup(monkeypatch)
+        client = NS(channel=channel, disconnect=AsyncMock(), listen=lambda *a: None, is_listening=lambda: False)
+        channel.connect = AsyncMock(return_value=client)
+        monkeypatch.setattr("voice_conversation.integration.shutil.which", lambda n: "/test/ffmpeg")
+        monkeypatch.setattr(ReceiveBackend, "client_class", lambda self: object)
+
+        async def broken(backend, vc):
+            raise RuntimeError("receiver failed to start")
+
+        monkeypatch.setattr(ReceiveBackend, "start", broken)
+        monkeypatch.setattr(session_module, "Segmenter", lambda *a: NS(users={}, metrics={}))
+        prepare = AsyncMock(return_value="")
+        monkeypatch.setattr("voice_conversation.integration.prepare_level_options", prepare)
+        try:
+            await service.command(ctx, "start")
+            client.disconnect.assert_awaited_once()
+            assert not service.sessions and not service.clients
+            prepare.assert_awaited_once()                    # the FFmpeg check ran off the event loop first
+        finally:
+            service.sessions.clear()
+            await service.bot.close()
+
+    asyncio.run(check())
+
+
+def test_a_split_name_still_asks_him_to_leave():
+    from voice_conversation import names
+
+    assert names.leave_intent("Scara Mouche, leave the call", "scaramouche")
+    assert names.leave_intent("Scaramouche, leave the call", "scaramouche")
+    assert not names.leave_intent("Wanderer, leave the call", "scaramouche")
+
+
+def test_the_first_ffmpeg_check_does_not_freeze_the_bot(monkeypatch):
+    def slow_run(*args, **kwargs):
+        time.sleep(0.2)                                      # ffmpeg -filters can take seconds
+        return NS(stdout=" loudnorm  ")
+
+    monkeypatch.setattr(session_module.subprocess, "run", slow_run)
+    session_module.level_options.cache_clear()
+
+    async def check():
+        fired, started = [], time.monotonic()
+        asyncio.get_running_loop().call_later(0.01, lambda: fired.append(time.monotonic() - started))
+        options = await session_module.prepare_level_options()   # the bot keeps running meanwhile
+        await asyncio.sleep(0)
+        assert fired and fired[0] < 0.15 and "loudnorm" in options
+
+    try:
+        asyncio.run(check())
+    finally:
+        session_module.level_options.cache_clear()

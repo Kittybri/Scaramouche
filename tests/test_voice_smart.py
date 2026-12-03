@@ -522,7 +522,8 @@ def test_voice_replies_search_only_when_asked(runtime):
         assert runtime._wants_search(_request(runtime, asked, call)), asked
     for not_asked in ("Don't search for this", "Don’t search for our address", "I look up to you",
                       "there was a search party", "no, don't google it", "you don't need to look it up",
-                      "I was searching for my keys", "I'll look it up myself", "look it up", "no, search for it"):
+                      "I was searching for my keys", "I'll look it up myself", "look it up", "no, search for it",
+                      "Scaramouche, look it up", "don't search my address, look it up"):
         assert not runtime._wants_search(_request(runtime, not_asked, call)), not_asked
 
 
@@ -620,6 +621,11 @@ def test_the_bot_hands_its_spare_groq_keys_to_speech_to_text():
     ("Don’t search for our address", None),
     ("What's my address? Don’t search that. Look it up.", None),       # "it" may be what they ruled out
     ("My appointment is at noon. What's the weather in Kyoto? Look it up.", "What's the weather in Kyoto"),
+    ("Look up tomorrow's weather, my appointment is at noon.", "tomorrow's weather"),
+    ("Search for 3.5 miles in kilometers", "3.5 miles in kilometers"),
+    ("Look up the weather in Seattle, Washington", "the weather in Seattle, Washington"),
+    ("Scara, look up to the ceiling", None),
+    ("What's the score, look it up", "What's the score"),
 ])
 def test_only_what_they_asked_for_goes_to_the_search(runtime, monkeypatch, message, query):
     _, search = _enriched(runtime, monkeypatch, message, {"length": "long", "transcript": ""})

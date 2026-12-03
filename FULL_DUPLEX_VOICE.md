@@ -74,15 +74,16 @@ channel. Eligible humans who arrive later are included automatically and receive
 a bounded in-character greeting when the
 bot is free. A greeting waits up to 20 seconds for a free playback slot. Every
 greeting says the human's display name; a return during the
-same bot session uses a distinct rejoin line. A newcomer may answer the greeting for 30 seconds without saying his
-name, while the person he was already talking with keeps the conversation; if he answers the newcomer, both stay
-in it. With nobody else talking to him, the newcomer gets his attention as before. Bots are never included.
+same bot session uses a distinct rejoin line (about half of arrivals get no greeting). A newcomer he greeted may
+answer for 30 seconds without saying his name, while the person he was already talking with keeps the
+conversation; if he answers the newcomer, both stay in it. With nobody else talking to him, the newcomer gets his
+attention on arrival, as before. Bots are never included.
 When a full call loses someone, a person already waiting in the channel is heard from then on. Leaving the
 channel immediately removes the human from the live routing set and drops only their own queued audio (a mute or
 a move in another room changes nothing here); rejoining includes them again automatically. A join request from
-text must be put to him ("Scara, join voice chat", "Scara, voice chat?"); a remark ("Scara, your voice chat was
-fun yesterday"), a refusal ("Scara, no voice chat please") or a statement about themselves ("I can't join voice
-chat") is not one. Asked from outside voice, he picks only a room the person asking could join themselves.
+text must be put to him ("Scara, join voice chat", or the bare "Scara, voice chat?" as the whole message); a remark
+("Scara, voice chat ended", "Scara, your voice chat was fun yesterday"), a refusal ("Scara, no voice chat
+please") or a statement about themselves ("I can't join voice chat") is not one. Asked from outside voice, he picks only a room the person asking could join themselves.
 The bounded participant limit remains enforced. `!voice on/off` controls voice-note
 output when there is no live session; during a live session, `!voice off` is a
 legacy alias that ends the whole session, not a per-person setting.
@@ -97,8 +98,7 @@ legacy alias that ends the whole session, not a per-person setting.
 | `!voice mode direct_only` | Optional strict mode requiring the bot's spoken name |
 | `!voice mode conversation` | Default: answer the focused participant for 90 seconds after playback; explicit partner addressing clears focus |
 | `!voice mode active_room` | Answer any eligible human in the active room; never bots or people outside it |
-| `!voice interrupt keyword` | Default: focused speaker + clear interruption phrase, or real words said over a reply being voiced (not noise, echo, "okay"/"yeah", or a request to go on such as "please don't stop" or "keep going", which is not a new question to answer
-afterwards either; "stop, don't keep going" stops him) |
+| `!voice interrupt keyword` | Default: focused speaker + clear interruption phrase, or real words said over a reply being voiced (not noise, echo, "okay"/"yeah", or a request to go on such as "please don't stop", "keep going", "no hurry" or "go ahead", which is not a new question to answer afterwards either; the last clear instruction counts, so "stop, don't keep going" and "go on. Actually, stop" stop him; "no" is a stop word only when it opens the line) |
 | `!voice interrupt natural` | Focused participant's sustained speech can stop output |
 | `!voice interrupt off` | Finish current output before handling another turn |
 | `!voice interrupt me natural` | Override your own session interruption preference |
@@ -130,8 +130,11 @@ A sentence also ends once the last 900ms are mostly quiet (`VOICE_ENDPOINT_SPEEC
 largest share of speech frames still counted as quiet), and audio counts as speech only with a dense 400ms
 stretch (`VOICE_MIN_SPEECH_DENSITY`, default 0.4). Replies are voiced piece by piece: the opening sentence on its
 own, each following piece synthesized while the previous one plays. Playback levels every clip to
-`VOICE_LOUDNESS_LUFS` (default -18; `off` disables it), and `VOICE_EMOTION_TAGS=off` turns off the Fish S2
-delivery cues and speed changes chosen from the voice state.
+`VOICE_LOUDNESS_LUFS` (default -18; `off` disables it; FFmpeg's filters are checked once, off the event loop, when
+the first session starts), and `VOICE_EMOTION_TAGS=off` turns off the Fish S2
+delivery cues and speed changes chosen from the voice state. When Fish is not configured or returns no audio,
+the reply text goes to Google text-to-speech (gTTS) instead, so Google also receives what he says, which can
+include words a caller said; there is no setting to turn this fallback off.
 Whisper is given the spoken language (`VOICE_STT_LANGUAGE`, default `en`; `auto` lets it detect the language).
 When Discord stops sending someone's audio altogether (its own voice detection has already waited), their sentence
 closes after 600ms instead of the full trailing wait (`VOICE_PACKET_GAP_MS`, 200 up to the trailing-silence value;
@@ -170,7 +173,10 @@ appearing twice) in place of the text channel's history, and the voice rules las
 answers. It searches the web only when someone asks him to look something up ("search the weather", "can you
 google Kyoto", "What's the population of Japan? Look it up."; not "don't search", "I'll look it up myself" or "I
 look up to you"), and only what they asked him to look up goes to the search provider, never a part they ruled out;
-for "look it up", only the sentence just before it (a question if there is one).
+for "look it up", only what came just before it (the earlier part of the same sentence, as in "What's the score,
+look it up", else the sentence before, a question if there is one), and a query stops at a remark of their own
+("tomorrow's weather, my appointment is at noon") but not inside a number or a name ("3.5 miles", "Seattle,
+Washington").
 Before text-to-speech, links (a Markdown link keeps its text), mentions, markdown, numbered-list markers and
 bullets and emoji are removed, "2 * 3" is read as "2 times 3", and the reply is cut within 300 characters (short),
 600 (a few sentences) or 1400 (a story): at the last whole sentence that fits, else the last clause break, else a
@@ -212,7 +218,7 @@ theirs still queued or being transcribed, so it cannot come back after the delet
 
 Self/other-bot identity filtering prevents bot-to-bot STT loops. A small exact-text
 echo guard also rejects repeated output while he speaks or within 3 seconds after (someone saying his words later
-is talking, not echo). It is not full acoustic echo cancellation;
+is talking, not echo), and never a line whose playback did not start. It is not full acoustic echo cancellation;
 use headphones, particularly when both bots are present. Deliberate duo sessions
 remain under their existing orchestration. Lullaby will not autojoin an occupied
 bot connection. Soundboard playback does not terminate receive.
@@ -262,6 +268,7 @@ Troubleshooting: no packets → permissions/network; packets without DAVE
 success → MLS/fork/version; DAVE success without PCM → libopus/decoder; PCM without
 VAD → levels/microphone; VAD without STT → Groq quota/network/key; STT but no response
 → direct-only targeting/focus; generation but no audio → Fish/FFmpeg/Speak permission.
-An audio reader that stops while the session still wants audio counts as an unhealthy receiver, error or not.
+An audio reader that stops while the session still wants audio counts as an unhealthy receiver, error or not, also
+when it stops without reporting it.
 Stop and start explicitly after repairing an unhealthy receiver. This change is a
 foundation with known experimental receive risk, not an alternate Discord framework.

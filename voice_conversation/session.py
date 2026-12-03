@@ -134,15 +134,26 @@ _GO_ON = re.compile(
     r"\b(?:don't|dont|do\s+not|never)\s+stop\b"
     r"|" + _NOT_BEFORE + r"\bkeep\s+(?:going|talking)\b"
     r"|" + _NOT_BEFORE + r"\bgo\s+on\b(?!\s+(?:a|an|the)\b)"
-    r"|" + _NOT_BEFORE + r"\bcarry\s+on\b|\bplease\s+continue\b|^\s*continue\b",
+    r"|" + _NOT_BEFORE + r"\bcarry\s+on\b|\bplease\s+continue\b|^\s*continue\b"
+    r"|\bno\s+(?:hurry|rush)\b|\btake\s+your\s+time\b|" + _NOT_BEFORE + r"\bgo\s+ahead\b",  # reassurance, too
     re.I,
 )
 # Said instead of answering a spoken credential (text chat refuses one the same way).
 CREDENTIAL_WARNING = "Keep credentials out of the call. If that was a real one, change it. I won't pass it on."
 
 
+_STOP_WORDS = re.compile(r"\b(?:stop|wait|enough|shush|shh|skip|be\s+quiet|shut\s+up|hold\s+on)\b", re.I)
+
+
 def asks_to_go_on(text):
-    return bool(_GO_ON.search(_plain_apostrophes(text)))
+    """Asked to go on, as the last clear instruction: "Go on. Actually, stop" asks him to stop."""
+    text = _plain_apostrophes(text)
+    go = list(_GO_ON.finditer(text))
+    if not go:
+        return False
+    inside = [(match.start(), match.end()) for match in go]  # the "stop" in "don't stop" is not a stop
+    stops = [m.start() for m in _STOP_WORDS.finditer(text) if not any(a <= m.start() < b for a, b in inside)]
+    return not stops or max(stops) < go[-1].start()
 
 
 def discloses_credential(text):
@@ -212,7 +223,11 @@ def is_interrupt_keyword(text: str, name: str) -> bool:
     # A command may follow the character's name or a little ASR filler. Keep the
     # window short so a later conversational use of these words is not a barge-in.
     opening = words[:6]
-    if any(word in {"wait", "stop", "no", "listen", "skip", "shush", "shh"} for word in opening):
+    if any(word in {"wait", "stop", "listen", "skip", "shush", "shh"} for word in opening):
+        return True
+    # "No!" opens the line (after his name at most): "there is no hurry" is no command
+    span = names._name_span(words, name, opening=True)
+    if words[0] == "no" or (span and words[span:span + 1] == ["no"]):
         return True
     if any(
         opening[index : index + 2] in (["hold", "on"], ["shut", "up"], ["be", "quiet"])
@@ -269,6 +284,12 @@ class State(str, Enum):
     INTERRUPTING = "INTERRUPTING"
     CANCELLED = "CANCELLED"
     RECOVERING = "RECOVERING"
+
+
+async def prepare_level_options():
+    """Run the one-time FFmpeg filter check off the event loop: it can take seconds (10 s timeout), and done on
+    the first join it froze the whole bot. Later calls of level_options() return the cached answer."""
+    return await asyncio.to_thread(level_options)
 
 
 class Playback:
@@ -513,12 +534,14 @@ class Session:
             self.prune_call_log()
             self.call_log.append((time.monotonic(), uid, text))
 
-    def welcome(self, uid, seconds=30):
-        """Someone just joined and is greeted. They used to take over the conversation: the person he was talking
-        with had to say his name again while a silent newcomer did not."""
+    def welcome(self, uid, seconds=30, greeted=True):
+        """Someone just joined (greeted: his greeting to them was delivered). They used to take over the
+        conversation: the person he was talking with had to say his name again while a silent newcomer did not.
+        While someone else has his attention, only a newcomer he actually greeted may answer without his name."""
         now = time.monotonic()
         if self.focus not in (None, uid) and now < self.focus_until:
-            self.welcome_until[uid] = now + seconds
+            if greeted:
+                self.welcome_until[uid] = now + seconds
         else:
             self.focus, self.focus_until = uid, now + 90
 
@@ -727,6 +750,10 @@ class Session:
 
     async def transcribe_loop(self):
         while self.active:
+            if self.state == State.TRANSCRIBING and not self.busy() and self.jobs.empty():
+                # A dropped turn ("yeah", silence, echo...) left him showing TRANSCRIBING, and the interruption
+                # reactions are prepared only while he is LISTENING.
+                self.state = State.LISTENING
             utterance = await self.jobs.get()
             uid, epoch = utterance.user_id, utterance.epoch
             if (
@@ -1230,12 +1257,19 @@ class Session:
                     self.metrics["first_audio_ms"] = round(
                         (time.monotonic() - start) * 1000
                     )
-                self.recent_outputs.append(re.sub(r"\W+", " ", part.lower()).strip())
+                said = re.sub(r"\W+", " ", part.lower()).strip()
+                self.recent_outputs.append(said)  # before playback: his echo can arrive while he speaks
                 self.last_spoken = part
-                if reply_override is not None:
-                    delivered = await asyncio.wait_for(self.playback.play(audio), 12)
-                else:
-                    delivered = await self.playback.play(audio)
+                try:
+                    if reply_override is not None:
+                        delivered = await asyncio.wait_for(self.playback.play(audio), 12)
+                    else:
+                        delivered = await self.playback.play(audio)
+                except RuntimeError:
+                    # playback never started, so this line can never come back as his echo
+                    with contextlib.suppress(ValueError):
+                        self.recent_outputs.remove(said)
+                    raise
                 audio = None
                 self.spoke_until = time.monotonic()
                 if not delivered or not self.current(generation, uid, epoch):
