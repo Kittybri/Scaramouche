@@ -55,6 +55,9 @@ def join_intent(text, name, in_voice=False):
         return False
     if re.search(r"\b(?:don't|dont|do not|not|never|stop|why|how|what|who|where|when|whether|does|did|explain|should i|can i|let me|i want to|i'm)\b", text):
         return False
+    # "Scara, no voice chat please", "Scara, I can't join voice chat": a refusal, or about themselves
+    if re.search(r"\b(?:no|can't|cant|cannot|couldn't|won't|wont|i'll|i\s+(?:can|could|will|would|was|am|just|already))\b", text):
+        return False
     return bool(
         re.search(r"\b(?:join|hop|come|connect|enter|get into|start)\b.{0,65}\b(?:voice|vc)\b", text)
         # a bare "Scara, voice chat?" is a request; "Scara, your voice chat was fun yesterday" is a remark about it

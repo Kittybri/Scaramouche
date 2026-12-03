@@ -169,6 +169,7 @@ class VoiceConversation:
                 or getattr(before.channel, "id", None) == session.channel_id
             ):
                 session.consent(member.id, False)
+                await self.fill_open_places(session, member.guild)
         elif (
             not member.bot
             and getattr(before.channel, "id", None) != session.channel_id
@@ -177,10 +178,21 @@ class VoiceConversation:
                 _welcome(session, member.id)
                 self.queue_greeting(session, member)
 
+    async def fill_open_places(self, session, guild):
+        """A full call lost someone: people already waiting in the channel are heard now (no greeting, they were
+        already here). The fifth person used to stay unheard after a place opened."""
+        channel = guild.get_channel(session.channel_id) if guild and hasattr(guild, "get_channel") else None
+        for waiting in list(getattr(channel, "members", None) or ()):
+            if len(getattr(session, "participants", ())) >= session.limits.participants:
+                break
+            if not waiting.bot and waiting.id not in session.participants:
+                await self.enroll(session, waiting)
+
     async def forget_call_lines(self, uid):
         """Privacy deletion and !forget: what they said aloud leaves every live call transcript."""
         for session in list(self.sessions.values()):
-            forget = getattr(session, "forget_lines", None)
+            # also speech of theirs still queued or being transcribed, so it cannot come back after the deletion
+            forget = getattr(session, "forget_speaker", None) or getattr(session, "forget_lines", None)
             if forget:
                 forget(uid)
 

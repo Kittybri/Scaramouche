@@ -619,6 +619,7 @@ def test_the_bot_hands_its_spare_groq_keys_to_speech_to_text():
     ("I'll look it up myself", None),
     ("Don’t search for our address", None),
     ("What's my address? Don’t search that. Look it up.", None),       # "it" may be what they ruled out
+    ("My appointment is at noon. What's the weather in Kyoto? Look it up.", "What's the weather in Kyoto"),
 ])
 def test_only_what_they_asked_for_goes_to_the_search(runtime, monkeypatch, message, query):
     _, search = _enriched(runtime, monkeypatch, message, {"length": "long", "transcript": ""})

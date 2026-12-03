@@ -129,6 +129,8 @@ def test_someone_leaving_takes_only_their_own_audio_with_them():
 # ── he joins only when asked, and only where the asker could go ──────────────
 @pytest.mark.parametrize("text,join", [
     ("Scara, your voice chat was fun yesterday", False),     # a remark about the call
+    ("Scara, no voice chat please", False),                  # a refusal
+    ("Scara, I can't join voice chat", False),               # about themselves
     ("Scara, voice chat?", True),
     ("scara voice chat please", True),
     ("Scaramouche join voice chat", True),
@@ -230,6 +232,7 @@ def test_joining_the_call_does_not_take_the_conversation(monkeypatch):
     ("Don’t stop, keep going", False),
     ("go on", False),
     ("stop", True),
+    ("Stop, don't keep going", True),                        # "keep going" refused is no request to go on
     ("Scaramouche, stop talking", True),
     ("wait", True),
 ])
@@ -252,5 +255,152 @@ def test_the_listener_keeps_him_talking_when_asked_to():
         await asyncio.sleep(0.3)
         await _stop(s, worker)
         s.interrupt.assert_not_awaited()
+
+    asyncio.run(check())
+
+
+# ── review of 4d687ea ────────────────────────────────────────────────────────
+def test_speech_in_flight_when_their_data_is_deleted_is_dropped():
+    async def check():
+        release = asyncio.Event()
+
+        async def transcribe(pcm):
+            await release.wait()            # still being transcribed when the deletion runs
+            return pcm.decode()
+
+        s = make_session(stt=NS(transcribe=transcribe))
+        s.active = True
+        service = _service()
+        service.sessions[5] = s
+        worker = asyncio.create_task(s.transcribe_loop())
+        _hear(s, 1, "Scaramouche, remember my secret plan")
+        _hear(s, 1, "Scaramouche, and the other one")       # queued behind it
+        await asyncio.sleep(0.1)
+        await service.forget_call_lines(1)
+        release.set()
+        await asyncio.sleep(0.5)
+        await _stop(s, worker)
+        assert "secret plan" not in s.call_transcript() and "other one" not in s.call_transcript()
+        s.respond.assert_not_awaited()                     # nothing from before the deletion is answered
+        assert 1 in s.participants                         # they are still in the call
+
+    asyncio.run(check())
+
+
+def test_keep_going_lets_him_finish_without_another_reply():
+    async def check():
+        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode())))
+        s.active = True
+        s.focus, s.focus_until = 1, time.monotonic() + 60
+        s.interrupt = AsyncMock()
+        s.response_task = asyncio.get_running_loop().create_future()   # mid-reply
+        s.state = session_module.State.BOT_SPEAKING
+        worker = asyncio.create_task(s.transcribe_loop())
+        _hear(s, 1, "keep going")
+        await asyncio.sleep(0.3)
+        assert s.pending_response_task is None             # no extra answer to "keep going" afterwards
+        await _stop(s, worker)
+        s.interrupt.assert_not_awaited()
+
+    asyncio.run(check())
+
+
+def test_answering_a_newcomer_does_not_end_the_other_conversation():
+    async def check():
+        s = make_session()
+        s.active = True
+        s.mode = "CONVERSATION"
+        s.focus, s.focus_until = 1, time.monotonic() + 60   # talking with Kit
+        s.welcome(2)                                        # Pearl joins
+        await s.dispatch_response(2, "Hi there!", s.epochs[2], time.monotonic(), {})
+        await asyncio.gather(s.response_task, return_exceptions=True)
+        assert s.relevant(1, "What about tomorrow?")         # Kit still has the conversation
+        assert s.relevant(2, "how are you")                  # and Pearl stays in it for now
+        s.welcome_until[2] = time.monotonic() + 1
+        s.keep_attention(2)                                  # each time he finishes speaking to her
+        assert s.welcome_until[2] > time.monotonic() + 80 and s.focus == 1
+
+    asyncio.run(check())
+
+
+def test_someone_waiting_is_heard_when_a_place_opens(monkeypatch):
+    from test_voice_integration import setup
+
+    async def check():
+        service, ctx, channel = setup(monkeypatch)
+        service.bot._connection.user = NS(id=9)
+        s = make_session()
+        s.channel_id, s.active = channel.id, True
+        s.participants = {1, 2, 3, 4}                       # the call is full
+        service.sessions[ctx.guild.id] = s
+
+        def member(uid, *, bot=False):
+            return NS(id=uid, bot=bot, guild=ctx.guild, voice=NS(channel=channel))
+
+        channel.members = [member(1), member(2), member(3), member(5), member(9, bot=True)]
+        ctx.guild.get_channel = lambda cid: channel if cid == channel.id else None
+        try:
+            await service.voice_state(member(4), NS(channel=channel), NS(channel=None))
+            assert s.participants == {1, 2, 3, 5}           # the fifth person is heard once a place opens
+        finally:
+            service.sessions.clear()
+            await service.bot.close()
+
+    asyncio.run(check())
+
+
+def test_a_reader_that_stops_on_its_own_marks_the_session_unhealthy():
+    pytest.importorskip("discord.ext.voice_recv")
+    from voice_conversation.receive import ReceiveBackend
+
+    async def check():
+        backend = ReceiveBackend(lambda: {1})
+        vc = NS(listen=Mock(), stop_listening=Mock(), is_listening=lambda: True,
+                _reader=NS(packet_router=NS(destroy_all_decoders=Mock())), ws=NS(speak=AsyncMock()))
+        await backend.start(vc)
+        assert not backend.unhealthy()
+        after = vc.listen.call_args.kwargs["after"]
+        after(None)                                         # the reader stopped without an error
+        assert backend.unhealthy()
+        quiet = ReceiveBackend(lambda: {1})
+        await quiet.start(vc)
+        after = vc.listen.call_args.kwargs["after"]
+        await quiet.stop()
+        after(None)                                         # stopping it on purpose is not a failure
+        assert not quiet.failed
+
+    asyncio.run(check())
+
+
+def test_saying_what_he_said_long_ago_is_not_echo():
+    async def check():
+        s = make_session()
+        s.recent_outputs.append("fine whatever you say")
+        s.state = session_module.State.LISTENING
+        s.spoke_until = time.monotonic() - 300                # he said it five minutes ago
+        assert not s.echo_of_own_words("fine whatever you say", time.monotonic())
+        s.spoke_until = time.monotonic()                      # right after he said it, it is his echo
+        assert s.echo_of_own_words("fine whatever you say", time.monotonic())
+
+    asyncio.run(check())
+
+
+def test_the_credential_warning_waits_its_turn_instead_of_being_skipped():
+    async def check():
+        said = []
+        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode())),
+                         synthesize=AsyncMock(side_effect=lambda uid, text: said.append(text) or b"a"))
+        s.active = True
+        busy = asyncio.get_running_loop().create_future()
+        s.response_task = busy                               # answering someone else
+        worker = asyncio.create_task(s.transcribe_loop())
+        _hear(s, 1, CREDENTIAL + ", Scaramouche")            # said to him, without cutting in
+        await asyncio.sleep(0.2)
+        assert not busy.done()                               # his other reply was not interrupted
+        busy.set_result(None)                                # that reply ends
+        await asyncio.sleep(0.6)
+        await _stop(s, worker)
+        assert " ".join(said) == CREDENTIAL_WARNING
+        s.respond.assert_not_awaited()
 
     asyncio.run(check())

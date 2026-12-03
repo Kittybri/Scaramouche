@@ -114,6 +114,8 @@ CONTINUATION_WINDOW_S = 2.0
 # the first. "I think so" waits this long at most, not the unfinished-sentence window.
 _CONTINUATION_CUE = re.compile(r"(?:\b(?:maybe|because|and|but|so)|\.\.\.)\s*$", re.I)
 CUE_WAIT_S = 0.45
+# How long after he stops speaking a word-for-word repeat of his line can still be his own echo.
+ECHO_TAIL_S = 3.0
 # How long lines said aloud stay in the call transcript (and in memory).
 CALL_WINDOW_S = 180
 # Never cut short: distress, or a plain request for urgent help. Narrower than personality.urgent(), which also
@@ -127,9 +129,12 @@ _ASKS_FOR_HELP = re.compile(
 
 
 # Asked to go on, not to stop: "please don't stop", "keep going", "go on" (not "go on a trip"), "carry on".
+_NOT_BEFORE = r"(?<!don't\s)(?<!dont\s)(?<!not\s)(?<!never\s)"  # "stop, don't keep going" asks him to stop
 _GO_ON = re.compile(
-    r"\b(?:don't|dont|do\s+not|never)\s+stop\b|\bkeep\s+(?:going|talking)\b|\bgo\s+on\b(?!\s+(?:a|an|the)\b)"
-    r"|\bcarry\s+on\b|\bplease\s+continue\b|^\s*continue\b",
+    r"\b(?:don't|dont|do\s+not|never)\s+stop\b"
+    r"|" + _NOT_BEFORE + r"\bkeep\s+(?:going|talking)\b"
+    r"|" + _NOT_BEFORE + r"\bgo\s+on\b(?!\s+(?:a|an|the)\b)"
+    r"|" + _NOT_BEFORE + r"\bcarry\s+on\b|\bplease\s+continue\b|^\s*continue\b",
     re.I,
 )
 # Said instead of answering a spoken credential (text chat refuses one the same way).
@@ -448,44 +453,58 @@ class Session:
                 self.backend.grant(uid)
         else:
             self.participants.discard(uid)
-            if self.pending_response_user == uid:
-                self.clear_pending_response()
             if self.feature_router:
                 self.feature_router.revoke(uid)
             self.user_interrupt.pop(uid, None)
-            # what they said aloud leaves the call transcript with them
-            self.forget_lines(uid)
             self.welcome_until.pop(uid, None)
-            self.epochs[uid] += 1
-            self.segmenter.users.pop(uid, None)
             if hasattr(self.backend, "revoke"):
                 self.backend.revoke(uid)
-            # Drop their queued PCM (bounded, safest for revoked/rejoined IDs). Everyone else's stays: a departure
-            # used to erase the last moments of whoever was talking.
-            frames = self.backend.frames
-            if hasattr(frames, "mutex") and hasattr(frames, "queue"):
-                with frames.mutex:  # the receive thread cannot add a frame halfway through
-                    kept = [frame for frame in frames.queue if frame[0] != uid]
-                    frames.queue.clear()
-                    frames.queue.extend(kept)
-                    frames.not_full.notify_all()
-            else:
-                while not frames.empty():
-                    with contextlib.suppress(queue.Empty):
-                        frames.get_nowait()
-            retained = []
-            while not self.jobs.empty():
-                job = self.jobs.get_nowait()
-                if job.user_id != uid:
-                    retained.append(job)
-            for job in retained:
-                self.jobs.put_nowait(job)
-            if uid == self.current_user:
-                self.generation += 1
-                if self.response_task:
-                    self.response_task.cancel()
+            self.forget_speaker(uid)
             if uid == self.focus:
                 self.focus, self.focus_until = None, 0
+
+    def forget_speaker(self, uid):
+        """Everything they have said so far goes: their call-transcript lines, speech queued or still being
+        transcribed, their queued audio and an answer being prepared for them. Used when they leave and when their
+        data is deleted (then they stay in the call, and what they say next is heard as usual; a line that was still
+        being transcribed during the deletion used to come back and be answered)."""
+        if self.pending_response_user == uid:
+            self.clear_pending_response()
+        self.forget_lines(uid)
+        self.epochs[uid] += 1
+        self.segmenter.users.pop(uid, None)
+        # Drop their queued PCM (bounded, safest for revoked/rejoined IDs). Everyone else's stays: a departure
+        # used to erase the last moments of whoever was talking.
+        frames = self.backend.frames
+        if hasattr(frames, "mutex") and hasattr(frames, "queue"):
+            with frames.mutex:  # the receive thread cannot add a frame halfway through
+                kept = [frame for frame in frames.queue if frame[0] != uid]
+                frames.queue.clear()
+                frames.queue.extend(kept)
+                frames.not_full.notify_all()
+        else:
+            while not frames.empty():
+                with contextlib.suppress(queue.Empty):
+                    frames.get_nowait()
+        retained = []
+        while not self.jobs.empty():
+            job = self.jobs.get_nowait()
+            if job.user_id != uid:
+                retained.append(job)
+        for job in retained:
+            self.jobs.put_nowait(job)
+        if uid == self.current_user:
+            self.generation += 1
+            if self.response_task:
+                self.response_task.cancel()
+
+    def keep_attention(self, uid):
+        """After he speaks to someone they keep his attention a while: the focus, or a greeted newcomer's window."""
+        now = time.monotonic()
+        if self.focus == uid:
+            self.focus_until = now + 90
+        elif uid in self.welcome_until:
+            self.welcome_until[uid] = now + 90
 
     def note_line(self, uid, text):
         """Something said aloud in the call (uid None: by him), for the next reply's context."""
@@ -560,10 +579,13 @@ class Session:
         """
         if not normalized:
             return False
-        if normalized in self.recent_outputs:
+        speaking_then = self.state == State.BOT_SPEAKING or started <= self.spoke_until
+        # An exact repeat counts while he speaks or just after; someone saying his words five minutes later is
+        # talking, not his loudspeaker echo.
+        if normalized in self.recent_outputs and (speaking_then or started <= self.spoke_until + ECHO_TAIL_S):
             return True
         heard = normalized.split()
-        if len(heard) < 4 or not (self.state == State.BOT_SPEAKING or started <= self.spoke_until):
+        if len(heard) < 4 or not speaking_then:
             return False
         said = " ".join(self.recent_outputs).split()
         matcher = SequenceMatcher(None, heard, said, autojunk=False)
@@ -874,11 +896,24 @@ class Session:
                 # feature. If it was said to him, he says so instead of answering.
                 self.metrics["credentials_withheld"] += 1
                 self.decision("credential_withheld", uid)
-                if self.relevant(uid, text) and not self.busy():
-                    await self.submit(uid, "", reply=CREDENTIAL_WARNING)
+                if self.relevant(uid, text):
+                    # said after his current reply if he is busy (it used to be skipped)
+                    plan = {"reply": CREDENTIAL_WARNING}
+                    self.clear_pending_response()
+                    if self.busy():
+                        self.pending_response_user = uid
+                        self.pending_response_task = asyncio.create_task(
+                            self.dispatch_response(uid, "", epoch, utterance.ended, plan)
+                        )
+                    else:
+                        await self.dispatch_response(uid, "", epoch, utterance.ended, plan)
                 continue
             # The finished line goes into the call transcript once, a joined continuation included.
             self.note_line(uid, text)
+            if self.busy() and asks_to_go_on(text):
+                # "Keep going" while he is answering: he goes on, and it is no new question to answer after.
+                self.decision("asked_to_go_on", uid)
+                continue
             if self.on_spoken_leave and is_spoken_leave_command(text, self.name):
                 self.leave_requested = True
                 self.decision("spoken_leave_requested", uid)
@@ -934,7 +969,13 @@ class Session:
             ):
                 self.decision("discarded_before_response", uid)
                 return
-            self.focus, self.focus_until = uid, time.monotonic() + 90
+            now = time.monotonic()
+            if self.focus not in (None, uid) and now < self.focus_until and now < self.welcome_until.get(uid, 0):
+                # answering someone he just greeted: they stay in the conversation, and so does the person he
+                # was talking with (the newcomer used to get the floor alone)
+                self.welcome_until[uid] = now + 90
+            else:
+                self.focus, self.focus_until = uid, now + 90
             self.decision("response_scheduled", uid)
             self.current_user = uid
             self.generation += 1
@@ -1017,8 +1058,7 @@ class Session:
         self.recent_outputs.append(re.sub(r"\W+", " ", line.lower()).strip())
         self.spoke_until = time.monotonic()
         self.note_line(None, line)
-        if self.focus == uid:
-            self.focus_until = time.monotonic() + 90
+        self.keep_attention(uid)
         await self.remember(uid, line)
         await self.feature_event("bot_spoken", uid, line, {"duo": False})
         return True
@@ -1203,8 +1243,7 @@ class Session:
                     return
                 self.completed += 1
                 self.note_line(None, part)
-                if self.focus == uid:
-                    self.focus_until = time.monotonic() + 90
+                self.keep_attention(uid)
                 self.decision("playback_completed", uid)
                 self.metrics["spoken_chunks"] += 1
                 await self.remember(uid, part)

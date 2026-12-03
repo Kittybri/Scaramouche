@@ -251,8 +251,11 @@ class ReceiveBackend:
         self.vc = voice_client
         self.active = True
         try:
+            # A reader that stops while the session still wants audio has failed, error or not (it used to stop
+            # quietly and the session kept reporting itself healthy while hearing nothing). stop() clears active
+            # first, so stopping on purpose is not a failure.
             voice_client.listen(
-                Sink(), after=lambda error: setattr(self, "failed", bool(error))
+                Sink(), after=lambda error: setattr(self, "failed", bool(error) or self.active)
             )
             # Discord needs our SSRC/speaking state registered even when this
             # session only receives. Otherwise a fresh connection can receive

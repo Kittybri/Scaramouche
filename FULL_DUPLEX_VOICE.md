@@ -75,13 +75,14 @@ a bounded in-character greeting when the
 bot is free. A greeting waits up to 20 seconds for a free playback slot. Every
 greeting says the human's display name; a return during the
 same bot session uses a distinct rejoin line. A newcomer may answer the greeting for 30 seconds without saying his
-name, while the person he was already talking with keeps the conversation; with nobody else talking to him, the
-newcomer gets his attention as before. Bots are never included. Leaving the
+name, while the person he was already talking with keeps the conversation; if he answers the newcomer, both stay
+in it. With nobody else talking to him, the newcomer gets his attention as before. Bots are never included.
+When a full call loses someone, a person already waiting in the channel is heard from then on. Leaving the
 channel immediately removes the human from the live routing set and drops only their own queued audio (a mute or
 a move in another room changes nothing here); rejoining includes them again automatically. A join request from
-text must be put to him ("Scara, join voice chat", "Scara, voice chat?"); a remark such as "Scara, your voice chat
-was fun yesterday" is not one. Asked from outside voice, he picks only a room the person asking could join
-themselves.
+text must be put to him ("Scara, join voice chat", "Scara, voice chat?"); a remark ("Scara, your voice chat was
+fun yesterday"), a refusal ("Scara, no voice chat please") or a statement about themselves ("I can't join voice
+chat") is not one. Asked from outside voice, he picks only a room the person asking could join themselves.
 The bounded participant limit remains enforced. `!voice on/off` controls voice-note
 output when there is no live session; during a live session, `!voice off` is a
 legacy alias that ends the whole session, not a per-person setting.
@@ -96,7 +97,8 @@ legacy alias that ends the whole session, not a per-person setting.
 | `!voice mode direct_only` | Optional strict mode requiring the bot's spoken name |
 | `!voice mode conversation` | Default: answer the focused participant for 90 seconds after playback; explicit partner addressing clears focus |
 | `!voice mode active_room` | Answer any eligible human in the active room; never bots or people outside it |
-| `!voice interrupt keyword` | Default: focused speaker + clear interruption phrase, or real words said over a reply being voiced (not noise, echo, "okay"/"yeah", or a request to go on such as "please don't stop" or "keep going") |
+| `!voice interrupt keyword` | Default: focused speaker + clear interruption phrase, or real words said over a reply being voiced (not noise, echo, "okay"/"yeah", or a request to go on such as "please don't stop" or "keep going", which is not a new question to answer
+afterwards either; "stop, don't keep going" stops him) |
 | `!voice interrupt natural` | Focused participant's sustained speech can stop output |
 | `!voice interrupt off` | Finish current output before handling another turn |
 | `!voice interrupt me natural` | Override your own session interruption preference |
@@ -167,7 +169,8 @@ labelled by speaker (at most 14 lines, his own included; the line he answers fol
 appearing twice) in place of the text channel's history, and the voice rules last, right before the line he
 answers. It searches the web only when someone asks him to look something up ("search the weather", "can you
 google Kyoto", "What's the population of Japan? Look it up."; not "don't search", "I'll look it up myself" or "I
-look up to you"), and only what they asked him to look up goes to the search provider, never a part they ruled out.
+look up to you"), and only what they asked him to look up goes to the search provider, never a part they ruled out;
+for "look it up", only the sentence just before it (a question if there is one).
 Before text-to-speech, links (a Markdown link keeps its text), mentions, markdown, numbered-list markers and
 bullets and emoji are removed, "2 * 3" is read as "2 times 3", and the reply is cut within 300 characters (short),
 600 (a few sentences) or 1400 (a story): at the last whole sentence that fits, else the last clause break, else a
@@ -203,11 +206,13 @@ already accepted for generation may finish existing memory updates, but unsaid
 assistant drafts are not recorded as delivered. Provider retention policies remain
 separate from local deletion. Do not speak credentials to the bot: as in text chat, a line that discloses one
 ("my password is ...", an API key) is never sent to the reply model, kept in the call transcript or given to a
-feature; if it was said to him, he says so instead of answering. Privacy deletion and `!forget` also remove that
-person's lines from any live call transcript.
+feature; if it was said to him, he says so instead of answering (after his current reply, if he is busy).
+Privacy deletion and `!forget` also remove that person's lines from any live call transcript, and drop speech of
+theirs still queued or being transcribed, so it cannot come back after the deletion.
 
 Self/other-bot identity filtering prevents bot-to-bot STT loops. A small exact-text
-echo guard also rejects repeated output. It is not full acoustic echo cancellation;
+echo guard also rejects repeated output while he speaks or within 3 seconds after (someone saying his words later
+is talking, not echo). It is not full acoustic echo cancellation;
 use headphones, particularly when both bots are present. Deliberate duo sessions
 remain under their existing orchestration. Lullaby will not autojoin an occupied
 bot connection. Soundboard playback does not terminate receive.
@@ -257,5 +262,6 @@ Troubleshooting: no packets → permissions/network; packets without DAVE
 success → MLS/fork/version; DAVE success without PCM → libopus/decoder; PCM without
 VAD → levels/microphone; VAD without STT → Groq quota/network/key; STT but no response
 → direct-only targeting/focus; generation but no audio → Fish/FFmpeg/Speak permission.
+An audio reader that stops while the session still wants audio counts as an unhealthy receiver, error or not.
 Stop and start explicitly after repairing an unhealthy receiver. This change is a
 foundation with known experimental receive risk, not an alternate Discord framework.

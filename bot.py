@@ -1984,9 +1984,11 @@ _QUERY_END = re.compile(r"(?:\s+(?:for\s+me|please|real\s+quick|quickly|online|o
 def _voice_search_query(text: str) -> str:
     """What to look up for a request said aloud: only the part they asked for ("" when they asked for nothing)."""
     text = (text or "").replace("’", "'").replace("‘", "'")
-    sentences = [s.strip() for s in re.split(r"[.!?;]+", text) if s.strip()]
-    requests, refer_back = set(), False
-    for index, sentence in enumerate(sentences):
+    parts = re.split(r"([.!?;]+)", text)
+    sentences = [(parts[i].strip(), "?" in (parts[i + 1] if i + 1 < len(parts) else ""))
+                 for i in range(0, len(parts), 2) if parts[i].strip()]
+    requests, refer_back, first_request = set(), False, None
+    for index, (sentence, _) in enumerate(sentences):
         starts = [0] + [m.end() for m in re.finditer(r",\s*", sentence)]   # a request may follow "Hey Scaramouche,"
         for start in starts:
             clause = sentence[start:]
@@ -1996,17 +1998,23 @@ def _voice_search_query(text: str) -> str:
                 query = _QUERY_END.sub("", _QUERY_STOP.split(match.group("query"))[0].strip(" ,"))
                 if query.lower() not in {"it", "this", "that", "them", ""}:
                     return query
-                refer_back = True
+                refer_back, first_request = True, index if first_request is None else first_request
                 break
             if _VOICE_LOOK_IT_UP.match(clause):
                 requests.add(index)
-                refer_back = True
+                refer_back, first_request = True, index if first_request is None else first_request
                 break
-    rest = [s for index, s in enumerate(sentences) if index not in requests]
-    if not refer_back or any(_VOICE_REFUSED.search(s) for s in rest):
-        # nothing asked for, or "it" could be the very thing they ruled out ("Don't search that. Look it up.")
+    if not refer_back:
         return ""
-    return " ".join(rest).strip()  # "Look it up": the rest of what they said
+    others = [sentence for index, (sentence, _) in enumerate(sentences) if index not in requests]
+    if any(_VOICE_REFUSED.search(sentence) for sentence in others):
+        return ""  # "it" could be the very thing they ruled out ("Don't search that. Look it up.")
+    # "Look it up": "it" is what they said just before, a question if there is one; never everything else they said
+    # ("My appointment is at noon. What's the weather in Kyoto? Look it up." searches only the weather).
+    before = [(sentence, question) for index, (sentence, question) in enumerate(sentences)
+              if index < first_request and index not in requests]
+    questions = [sentence for sentence, question in before if question]
+    return questions[-1] if questions else (before[-1][0] if before else "")
 
 
 def _search_query(request) -> str:
