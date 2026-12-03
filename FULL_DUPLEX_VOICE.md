@@ -74,8 +74,14 @@ channel. Eligible humans who arrive later are included automatically and receive
 a bounded in-character greeting when the
 bot is free. A greeting waits up to 20 seconds for a free playback slot. Every
 greeting says the human's display name; a return during the
-same bot session uses a distinct rejoin line. Bots are never included. Leaving the
-channel immediately removes the human from the live routing set; rejoining includes them again automatically.
+same bot session uses a distinct rejoin line. A newcomer may answer the greeting for 30 seconds without saying his
+name, while the person he was already talking with keeps the conversation; with nobody else talking to him, the
+newcomer gets his attention as before. Bots are never included. Leaving the
+channel immediately removes the human from the live routing set and drops only their own queued audio (a mute or
+a move in another room changes nothing here); rejoining includes them again automatically. A join request from
+text must be put to him ("Scara, join voice chat", "Scara, voice chat?"); a remark such as "Scara, your voice chat
+was fun yesterday" is not one. Asked from outside voice, he picks only a room the person asking could join
+themselves.
 The bounded participant limit remains enforced. `!voice on/off` controls voice-note
 output when there is no live session; during a live session, `!voice off` is a
 legacy alias that ends the whole session, not a per-person setting.
@@ -90,7 +96,7 @@ legacy alias that ends the whole session, not a per-person setting.
 | `!voice mode direct_only` | Optional strict mode requiring the bot's spoken name |
 | `!voice mode conversation` | Default: answer the focused participant for 90 seconds after playback; explicit partner addressing clears focus |
 | `!voice mode active_room` | Answer any eligible human in the active room; never bots or people outside it |
-| `!voice interrupt keyword` | Default: focused speaker + clear interruption phrase, or real words said over a reply being voiced (not noise, echo or "okay"/"yeah") |
+| `!voice interrupt keyword` | Default: focused speaker + clear interruption phrase, or real words said over a reply being voiced (not noise, echo, "okay"/"yeah", or a request to go on such as "please don't stop" or "keep going") |
 | `!voice interrupt natural` | Focused participant's sustained speech can stop output |
 | `!voice interrupt off` | Finish current output before handling another turn |
 | `!voice interrupt me natural` | Override your own session interruption preference |
@@ -195,7 +201,10 @@ VC to decide whether it addresses the bot; this is not on-device transcription.
 Already-transmitted provider requests cannot be recalled after a session ends. User input
 already accepted for generation may finish existing memory updates, but unsaid
 assistant drafts are not recorded as delivered. Provider retention policies remain
-separate from local deletion. Do not speak credentials to the bot.
+separate from local deletion. Do not speak credentials to the bot: as in text chat, a line that discloses one
+("my password is ...", an API key) is never sent to the reply model, kept in the call transcript or given to a
+feature; if it was said to him, he says so instead of answering. Privacy deletion and `!forget` also remove that
+person's lines from any live call transcript.
 
 Self/other-bot identity filtering prevents bot-to-bot STT loops. A small exact-text
 echo guard also rejects repeated output. It is not full acoustic echo cancellation;

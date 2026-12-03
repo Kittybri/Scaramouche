@@ -9,10 +9,12 @@ from types import SimpleNamespace
 
 import aiohttp
 import discord
+
 from discord import app_commands
 from discord.ext import commands
 from awareness_features import classify_safety
 from interaction_policy import credential_disclosure
+from voice_conversation.speech import read_body
 
 log = logging.getLogger(__name__)
 VOICE_HELP = (
@@ -55,7 +57,10 @@ def join_intent(text, name, in_voice=False):
         return False
     return bool(
         re.search(r"\b(?:join|hop|come|connect|enter|get into|start)\b.{0,65}\b(?:voice|vc)\b", text)
-        or re.search(r"\b(?:voice|vc)\b.{0,15}\b(?:channel|chat|cahat|call)\b", text)
+        # a bare "Scara, voice chat?" is a request; "Scara, your voice chat was fun yesterday" is a remark about it
+        or len(text.split()) <= 5
+        and not re.search(r"\b(?:your|my|our|their|his|her|was|were|yesterday|earlier|last)\b", text)
+        and re.search(r"\b(?:voice|vc)\b.{0,15}\b(?:channel|chat|cahat|call)\b", text)
         or in_voice and re.search(r"\b(?:join|hop in|hop on|connect to)\b.{0,12}\b(?:channel|call)\b", text)
     )
 
@@ -118,9 +123,10 @@ class VoiceCommands:
             ) as response:
                 if response.status != 200:
                     raise RuntimeError("voice_note_stt_http_failure")
-                raw = await response.content.read(8193)
-                if len(raw) > 8192:
-                    raise RuntimeError("voice_note_stt_response_too_large")
+                try:
+                    raw = await read_body(response.content, 8192)
+                except ValueError:
+                    raise RuntimeError("voice_note_stt_response_too_large") from None
         transcript = json.loads(raw).get("text", "")
         return transcript.strip()[:300] if isinstance(transcript, str) else ""
 

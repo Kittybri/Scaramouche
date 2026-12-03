@@ -1,0 +1,256 @@
+"""Scaramouche's voice calls after ASTRA's full audit (December 2026): what is said aloud stays where it belongs,
+another room cannot disturb the call, he joins only when asked, and he hears whole answers and whole requests."""
+
+import asyncio
+import inspect
+import time
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+import voice_conversation.session as session_module
+from test_voice_smart import make_session
+from voice_commands import join_intent
+from voice_conversation.session import CREDENTIAL_WARNING, is_interrupt_keyword, talks_over
+from voice_conversation.speech import GroqSTT, Utterance, read_body
+
+CREDENTIAL = "my password is hunter2222"
+
+
+@pytest.fixture
+def runtime(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    import bot
+
+    return bot
+
+
+def _hear(session, uid, words):
+    now = time.monotonic()
+    session.enqueue(Utterance(uid, words.encode(), now - 0.3, now))
+
+
+async def _stop(session, worker):
+    worker.cancel()
+    await asyncio.gather(worker, return_exceptions=True)
+    for task in (session.response_task, session.pending_response_task):
+        if task and not task.done():
+            task.cancel()
+        if task:
+            await asyncio.gather(task, return_exceptions=True)
+
+
+def _service():
+    from voice_conversation.integration import VoiceConversation
+
+    return VoiceConversation(NS(), NS(), "scaramouche", AsyncMock(), AsyncMock(), "key")
+
+
+# ── what is said aloud stays where it belongs ────────────────────────────────
+def test_a_spoken_credential_never_reaches_the_transcript_or_the_model():
+    async def check():
+        said = []
+        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode())),
+                         synthesize=AsyncMock(side_effect=lambda uid, text: said.append(text) or b"a"))
+        s.active = True
+        worker = asyncio.create_task(s.transcribe_loop())
+        _hear(s, 2, "Pearl here, " + CREDENTIAL)          # not said to him
+        await asyncio.sleep(0.3)
+        _hear(s, 1, "Scaramouche, " + CREDENTIAL)          # said to him
+        await asyncio.sleep(0.6)
+        await _stop(s, worker)
+        assert "hunter2222" not in s.call_transcript()
+        s.respond.assert_not_awaited()                     # the model never saw it
+        assert " ".join(said) == CREDENTIAL_WARNING          # he says why instead of answering
+        assert s.metrics["credentials_withheld"] == 2
+        s.note_line(2, CREDENTIAL)                         # nor can anything else put it in the transcript
+        assert all("hunter2222" not in text for _, _, text in s.call_log)
+
+    asyncio.run(check())
+
+
+def test_deleting_their_data_takes_their_words_out_of_live_calls():
+    async def check():
+        service = _service()
+        s = make_session()
+        service.sessions[5] = s
+        s.note_line(2, "my secret plan")
+        s.note_line(1, "hello")
+        await service.forget_call_lines(2)
+        transcript = s.call_transcript()
+        assert "secret plan" not in transcript and "hello" in transcript
+
+    asyncio.run(check())
+
+
+def test_privacy_deletion_and_forget_clear_the_call_transcript(runtime):
+    assert runtime.PRIVACY_DELETION.stages["voice_call_transcript"] == runtime.VOICE_CONVERSATION.forget_call_lines
+    assert "VOICE_CONVERSATION.forget_call_lines(ctx.author.id)" in inspect.getsource(runtime.forget_cmd.callback)
+
+
+# ── another room cannot disturb the call ─────────────────────────────────────
+def test_a_mute_in_another_room_leaves_the_call_alone(monkeypatch):
+    from test_voice_integration import setup
+
+    async def check():
+        service, ctx, channel = setup(monkeypatch)
+        service.bot._connection.user = NS(id=9)
+        s = make_session()
+        s.channel_id, s.participants = channel.id, {1}
+        service.sessions[ctx.guild.id] = s
+        for index in range(12):
+            s.backend.frames.put_nowait((1, b"pcm", index))
+        elsewhere = NS(id=999)
+        someone = NS(id=3, bot=False, guild=ctx.guild)
+        s.consent = Mock(wraps=s.consent)
+        try:
+            await service.voice_state(someone, NS(channel=elsewhere), NS(channel=elsewhere, deaf=False, self_deaf=False))
+            assert s.backend.frames.qsize() == 12           # all 240 ms of Kit's audio is still there
+            s.consent.assert_not_called()                    # a stranger elsewhere is not "leaving" this call
+        finally:
+            service.sessions.clear()
+            await service.bot.close()
+
+    asyncio.run(check())
+
+
+def test_someone_leaving_takes_only_their_own_audio_with_them():
+    async def check():
+        s = make_session()
+        for index in range(6):
+            s.backend.frames.put_nowait((1 if index % 2 else 2, b"pcm", index))
+        s.consent(2, False)
+        assert [frame[2] for frame in list(s.backend.frames.queue)] == [1, 3, 5]   # Kit's audio, in order
+
+    asyncio.run(check())
+
+
+# ── he joins only when asked, and only where the asker could go ──────────────
+@pytest.mark.parametrize("text,join", [
+    ("Scara, your voice chat was fun yesterday", False),     # a remark about the call
+    ("Scara, voice chat?", True),
+    ("scara voice chat please", True),
+    ("Scaramouche join voice chat", True),
+])
+def test_he_joins_when_asked_not_when_the_call_is_mentioned(text, join):
+    assert bool(join_intent(text, "scaramouche")) is join
+
+
+def test_a_request_from_outside_voice_never_picks_a_room_they_cannot_join():
+    service = _service()
+    me, asker = NS(id=9), NS(id=1)
+
+    def room(name, private):
+        def permissions_for(who):
+            allowed = who is me or not private
+            return NS(view_channel=allowed, connect=allowed, speak=allowed)
+
+        return NS(name=name, permissions_for=permissions_for)
+
+    lounge, staff = room("lounge", False), room("staff-only", True)
+    ctx = NS(guild=NS(me=me, voice_channels=[staff, lounge]), author=asker, channel=NS(name="staff-only"))
+    assert service.remote_room(ctx) is lounge               # not the private room named like this chat
+    ctx.guild.voice_channels = [staff]
+    assert service.remote_room(ctx) is None                 # and never the only room, if it is theirs to see
+
+
+# ── whole answers from speech-to-text ────────────────────────────────────────
+class _CM:
+    def __init__(self, value):
+        self.value = value
+
+    async def __aenter__(self):
+        return self.value
+
+    async def __aexit__(self, *args):
+        return False
+
+
+def test_a_transcription_that_arrives_in_pieces_is_read_whole(monkeypatch):
+    body = b'{"text": "Stop.", "segments": [{"text": "Stop.", "no_speech_prob": 0.01, "avg_logprob": -0.1}]}'
+    pieces = [body[:20], body[20:], b""]
+    response = NS(status=200, content=NS(read=AsyncMock(side_effect=lambda size: pieces.pop(0))))
+    monkeypatch.setattr("aiohttp.ClientSession", lambda **kwargs: _CM(NS(post=lambda *a, **k: _CM(response))))
+    assert asyncio.run(GroqSTT("key").transcribe(bytes(640))) == "Stop."
+
+
+def test_an_oversized_answer_is_still_refused():
+    content = NS(read=AsyncMock(side_effect=[b"x" * 40000, b"x" * 40000, b""]))
+    with pytest.raises(ValueError):
+        asyncio.run(read_body(content, 65536))
+
+
+# ── a newcomer may answer his greeting without taking over ───────────────────
+def test_a_newcomer_may_answer_his_greeting_without_taking_over():
+    async def check():
+        s = make_session()
+        s.mode = "CONVERSATION"
+        s.focus, s.focus_until = 1, time.monotonic() + 60   # talking with Kit
+        s.welcome(2)                                        # Pearl joins and is greeted
+        assert s.focus == 1
+        assert s.relevant(1, "What about tomorrow?")         # Kit keeps the conversation
+        assert s.relevant(2, "hi there")                     # Pearl may answer the greeting
+        s.welcome_until[2] = time.monotonic() - 1
+        assert not s.relevant(2, "hi there")                 # ...for a short while
+        s.focus, s.focus_until = None, 0
+        s.welcome(2)                                        # with nobody else talking to him, she has his ear
+        assert s.focus == 2
+
+    asyncio.run(check())
+
+
+def test_joining_the_call_does_not_take_the_conversation(monkeypatch):
+    from test_voice_integration import setup
+
+    async def check():
+        service, ctx, channel = setup(monkeypatch)
+        service.bot._connection.user = NS(id=9)
+        s = make_session()
+        s.channel_id = channel.id
+        s.focus, s.focus_until = 1, time.monotonic() + 60
+        service.sessions[ctx.guild.id] = s
+        service.enroll = AsyncMock(return_value=True)
+        service.queue_greeting = Mock()
+        newcomer = NS(id=2, bot=False, guild=ctx.guild)
+        try:
+            await service.voice_state(newcomer, NS(channel=None), NS(channel=channel))
+            assert s.focus == 1 and 2 in s.welcome_until
+            service.queue_greeting.assert_called_once_with(s, newcomer)
+        finally:
+            service.sessions.clear()
+            await service.bot.close()
+
+    asyncio.run(check())
+
+
+# ── "don't stop" keeps him going ─────────────────────────────────────────────
+@pytest.mark.parametrize("line,stops", [
+    ("Please don't stop telling that story", False),
+    ("Don’t stop, keep going", False),
+    ("go on", False),
+    ("stop", True),
+    ("Scaramouche, stop talking", True),
+    ("wait", True),
+])
+def test_asking_him_to_go_on_does_not_stop_him(line, stops):
+    assert is_interrupt_keyword(line, "scaramouche") is stops
+    if not stops:
+        assert not talks_over(line)
+
+
+def test_the_listener_keeps_him_talking_when_asked_to():
+    async def check():
+        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode())))
+        s.active = True
+        s.focus, s.focus_until = 1, time.monotonic() + 60
+        s.interrupt = AsyncMock()
+        s.response_task = asyncio.get_running_loop().create_future()   # mid-reply
+        s.state = session_module.State.BOT_SPEAKING
+        worker = asyncio.create_task(s.transcribe_loop())
+        _hear(s, 1, "Please don't stop telling that story")
+        await asyncio.sleep(0.3)
+        await _stop(s, worker)
+        s.interrupt.assert_not_awaited()
+
+    asyncio.run(check())

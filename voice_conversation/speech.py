@@ -238,6 +238,19 @@ class STTProvider(Protocol):
     async def transcribe(self, pcm: bytes) -> str: ...
 
 
+async def read_body(content, limit):
+    """The whole response body, refusing more than ``limit`` bytes. aiohttp hands a body over in pieces: one
+    read() returned only the first piece, and a valid transcription failed to parse."""
+    body = b""
+    while True:
+        piece = await content.read(limit + 1)
+        if not piece:
+            return body
+        body += piece
+        if len(body) > limit:
+            raise ValueError("response too large")
+
+
 class GroqSTT:
     """Final utterance STT, not a realtime/partial transcription API. No disk I/O."""
 
@@ -304,9 +317,10 @@ class GroqSTT:
                     if response.status != 200:
                         # the status says why: 429 rate limit or quota, 401/403 key, 5xx Groq itself
                         raise RuntimeError(f"stt_http_{int(response.status)}")
-                    raw = await response.content.read(65537)
-                    if len(raw) > 65536:
-                        raise RuntimeError("stt_response_too_large")
+                    try:
+                        raw = await read_body(response.content, 65536)
+                    except ValueError:
+                        raise RuntimeError("stt_response_too_large") from None
                     import json
 
                     return heard_text(json.loads(raw))

@@ -233,7 +233,7 @@ def test_whisper_is_asked_for_confidence(monkeypatch):
             return False
 
     body = b'{"text": "Stop.", "segments": [{"text": "Stop.", "no_speech_prob": 0.01, "avg_logprob": -0.1}]}'
-    response = NS(status=200, content=NS(read=AsyncMock(return_value=body)))
+    response = NS(status=200, content=NS(read=AsyncMock(side_effect=[body, b""])))
     monkeypatch.setattr("aiohttp.FormData", Form)
     monkeypatch.setattr("aiohttp.ClientSession", lambda **kwargs: CM(NS(post=Mock(return_value=CM(response)))))
     assert asyncio.run(GroqSTT("key").transcribe(bytes(640))) == "Stop."

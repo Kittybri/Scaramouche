@@ -6027,6 +6027,7 @@ async def forget_cmd(ctx,*,topic:str=None):
         result["tarot"] = await TAROT_STORE.forget(ctx.author.id, topic)
         await CHAOS.forget(ctx.author.id)
         await VOICE_CONVERSATION.features.forget_user(ctx.author.id)
+        await VOICE_CONVERSATION.forget_call_lines(ctx.author.id)
         await PC.require_forget(ctx.author.id)
         result["world"] = await WORLD.forget(ctx.author.id, topic)
         result.update(await self_store.forget_user_matches(ctx.author.id, topic))
@@ -7315,6 +7316,7 @@ PRIVACY_DELETION = PrivacyDeletionCoordinator(mem.db_path, {
     "self_model": self_store.delete_user_scoped_data,
     "server_chaos": CHAOS.forget,
     "voice_social": VOICE_CONVERSATION.features.forget_user,
+    "voice_call_transcript": VOICE_CONVERSATION.forget_call_lines,
     "runtime_ephemeral": _delete_runtime_stage,
     "companion": PC.require_forget,
     # Feature revocation can intentionally write false preference rows. Finish

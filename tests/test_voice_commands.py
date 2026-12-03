@@ -302,7 +302,7 @@ def test_voice_note_transcription_uses_bounded_groq_request(monkeypatch):
         bot, service, controller = setup()
         service.stt_key = "test-key-not-real"
         audio = NS(is_voice_message=lambda: True, duration=3, size=12, read=AsyncMock(return_value=b"OggSfake"))
-        response = NS(status=200, content=NS(read=AsyncMock(return_value=b'{"text":"Scara join voice chat"}')))
+        response = NS(status=200, content=NS(read=AsyncMock(side_effect=[b'{"text":"Scara join voice chat"}', b""])))
         response.__aenter__ = AsyncMock(return_value=response)
         response.__aexit__ = AsyncMock(return_value=None)
         class ResponseContext:
@@ -319,7 +319,8 @@ def test_voice_note_transcription_uses_bounded_groq_request(monkeypatch):
         monkeypatch.setattr(voice_commands.aiohttp, "ClientSession", lambda **_kwargs: ClientContext())
         assert await controller._transcribe_note(audio) == "Scara join voice chat"
         audio.read.assert_awaited_once_with()
-        response.content.read.assert_awaited_once_with(8193)
+        # read until the body ends, every read bounded
+        assert [call.args for call in response.content.read.await_args_list] == [(8193,), (8193,)]
         await bot.close()
     asyncio.run(run())
 

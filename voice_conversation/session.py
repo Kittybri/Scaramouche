@@ -126,6 +126,27 @@ _ASKS_FOR_HELP = re.compile(
 )
 
 
+# Asked to go on, not to stop: "please don't stop", "keep going", "go on" (not "go on a trip"), "carry on".
+_GO_ON = re.compile(
+    r"\b(?:don't|dont|do\s+not|never)\s+stop\b|\bkeep\s+(?:going|talking)\b|\bgo\s+on\b(?!\s+(?:a|an|the)\b)"
+    r"|\bcarry\s+on\b|\bplease\s+continue\b|^\s*continue\b",
+    re.I,
+)
+# Said instead of answering a spoken credential (text chat refuses one the same way).
+CREDENTIAL_WARNING = "Keep credentials out of the call. If that was a real one, change it. I won't pass it on."
+
+
+def asks_to_go_on(text):
+    return bool(_GO_ON.search(_plain_apostrophes(text)))
+
+
+def discloses_credential(text):
+    """The text chat's credential check: such a line never reaches the model, the call transcript or a feature."""
+    from interaction_policy import credential_disclosure
+
+    return credential_disclosure(_plain_apostrophes(text))
+
+
 def unfinished_sentence(text):
     text = _plain_apostrophes(text).strip()
     return any(rule.search(text) for rule in (_TRAILS_OFF, _NEVER_ENDS, _ENDS_BARE, _UNFINISHED_PHRASE))
@@ -175,6 +196,8 @@ def level_options() -> str:
 
 def is_interrupt_keyword(text: str, name: str) -> bool:
     """Recognize short spoken barge-in commands despite ordinary STT variation."""
+    if asks_to_go_on(text):  # "Please don't stop telling that story" stopped him
+        return False
     words = names.words(text)
     while words and words[0] in names.FILLERS:
         words.pop(0)
@@ -215,7 +238,7 @@ def is_backchannel(text: str) -> bool:
 
 def talks_over(text: str) -> bool:
     """Real words, not just an acknowledgement: enough to stop him when said over him."""
-    return bool(names.words(text)) and not is_backchannel(text)
+    return bool(names.words(text)) and not is_backchannel(text) and not asks_to_go_on(text)
 
 
 def names_bot_in_opening(text: str, name: str) -> bool:
@@ -326,6 +349,9 @@ class Session:
         # What was said aloud in the call lately, by everyone in it and by him: (time, uid or None for him, text).
         # His replies only saw his one-on-one history with the speaker, so in a group call he lost track.
         self.call_log = deque(maxlen=14)
+        # A newcomer he greeted may answer for a short while without the person he was talking with losing the
+        # conversation: uid -> until when their lines count as addressed to him.
+        self.welcome_until = {}
         self.stt_failures, self.stt_failing_since = 0, 0.0
         self.leave_requested = False
         self.leave_task = None
@@ -428,15 +454,25 @@ class Session:
                 self.feature_router.revoke(uid)
             self.user_interrupt.pop(uid, None)
             # what they said aloud leaves the call transcript with them
-            self.call_log = deque((line for line in self.call_log if line[1] != uid), maxlen=self.call_log.maxlen)
+            self.forget_lines(uid)
+            self.welcome_until.pop(uid, None)
             self.epochs[uid] += 1
             self.segmenter.users.pop(uid, None)
             if hasattr(self.backend, "revoke"):
                 self.backend.revoke(uid)
-            # Drop all queued PCM (bounded, safest for revoked/rejoined IDs).
-            while not self.backend.frames.empty():
-                with contextlib.suppress(queue.Empty):
-                    self.backend.frames.get_nowait()
+            # Drop their queued PCM (bounded, safest for revoked/rejoined IDs). Everyone else's stays: a departure
+            # used to erase the last moments of whoever was talking.
+            frames = self.backend.frames
+            if hasattr(frames, "mutex") and hasattr(frames, "queue"):
+                with frames.mutex:  # the receive thread cannot add a frame halfway through
+                    kept = [frame for frame in frames.queue if frame[0] != uid]
+                    frames.queue.clear()
+                    frames.queue.extend(kept)
+                    frames.not_full.notify_all()
+            else:
+                while not frames.empty():
+                    with contextlib.suppress(queue.Empty):
+                        frames.get_nowait()
             retained = []
             while not self.jobs.empty():
                 job = self.jobs.get_nowait()
@@ -454,9 +490,22 @@ class Session:
     def note_line(self, uid, text):
         """Something said aloud in the call (uid None: by him), for the next reply's context."""
         text = " ".join((text or "").split())[:300]
-        if text:
+        if text and not discloses_credential(text):
             self.prune_call_log()
             self.call_log.append((time.monotonic(), uid, text))
+
+    def welcome(self, uid, seconds=30):
+        """Someone just joined and is greeted. They used to take over the conversation: the person he was talking
+        with had to say his name again while a silent newcomer did not."""
+        now = time.monotonic()
+        if self.focus not in (None, uid) and now < self.focus_until:
+            self.welcome_until[uid] = now + seconds
+        else:
+            self.focus, self.focus_until = uid, now + 90
+
+    def forget_lines(self, uid):
+        """What someone said aloud leaves the call transcript (they left, or asked for their data to go)."""
+        self.call_log = deque((line for line in self.call_log if line[1] != uid), maxlen=self.call_log.maxlen)
 
     def queued_from(self, uid):
         """Whether a turn from this speaker is waiting to be transcribed (the queue keeps its order)."""
@@ -646,11 +695,12 @@ class Session:
         addressed = names.mentions(text, self.name)
         interrupted = self.interruption and self.interruption["user_id"] == uid
         focused = uid == self.focus and time.monotonic() < self.focus_until
+        welcomed = time.monotonic() < self.welcome_until.get(uid, 0)
         return bool(
             addressed
             or interrupted
             or self.mode == "ACTIVE_ROOM"
-            or (self.mode == "CONVERSATION" and focused)
+            or (self.mode == "CONVERSATION" and (focused or welcomed))
         )
 
     async def transcribe_loop(self):
@@ -818,6 +868,14 @@ class Session:
                 or uid not in self.participants
                 or epoch != self.epochs[uid]
             ):
+                continue
+            if discloses_credential(text):
+                # As in text chat: a credential said aloud never reaches the model, the call transcript or a
+                # feature. If it was said to him, he says so instead of answering.
+                self.metrics["credentials_withheld"] += 1
+                self.decision("credential_withheld", uid)
+                if self.relevant(uid, text) and not self.busy():
+                    await self.submit(uid, "", reply=CREDENTIAL_WARNING)
                 continue
             # The finished line goes into the call transcript once, a joined continuation included.
             self.note_line(uid, text)

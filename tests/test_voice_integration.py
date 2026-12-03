@@ -520,7 +520,7 @@ def test_stt_http_path(monkeypatch, status, body, expected):
         async def __aexit__(self, *args):
             pass
 
-    response = NS(status=status, content=NS(read=AsyncMock(return_value=body)))
+    response = NS(status=status, content=NS(read=AsyncMock(side_effect=[body, b""])))
     client = NS(post=Mock(return_value=CM(response)))
     monkeypatch.setattr("aiohttp.ClientSession", lambda **kwargs: CM(client))
 

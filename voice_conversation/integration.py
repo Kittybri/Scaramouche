@@ -24,6 +24,16 @@ def _someone_speaking(session):
     return bool(speaking()) if callable(speaking) else bool(session.segmenter.users)
 
 
+def _welcome(session, uid):
+    """A greeted newcomer (Session.welcome: they may answer without taking over the conversation); a minimal
+    session object just gives them the focus, as before."""
+    welcome = getattr(session, "welcome", None)
+    if welcome:
+        welcome(uid)
+    else:
+        session.focus, session.focus_until = uid, time.monotonic() + 90
+
+
 class VoiceConversation:
     def __init__(
         self, bot, mem, name, respond, tts, stt_key, owner_id=0, on_spoken=None, partner_id=0,
@@ -152,14 +162,27 @@ class VoiceConversation:
             if task:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
-            session.consent(member.id, False)
+            # Only someone leaving this call is revoked: a mute or a move in another room is not about it (it
+            # used to discard the queued audio of whoever was talking here).
+            if (
+                member.id in getattr(session, "participants", ())
+                or getattr(before.channel, "id", None) == session.channel_id
+            ):
+                session.consent(member.id, False)
         elif (
             not member.bot
             and getattr(before.channel, "id", None) != session.channel_id
         ):
             if await self.enroll(session, member, announce=True):
-                session.focus, session.focus_until = member.id, time.monotonic() + 90
+                _welcome(session, member.id)
                 self.queue_greeting(session, member)
+
+    async def forget_call_lines(self, uid):
+        """Privacy deletion and !forget: what they said aloud leaves every live call transcript."""
+        for session in list(self.sessions.values()):
+            forget = getattr(session, "forget_lines", None)
+            if forget:
+                forget(uid)
 
     def queue_partner_arrival(self, session, member):
         key = (member.guild.id, member.id)
@@ -265,7 +288,7 @@ class VoiceConversation:
                                 ]
                             )
                         if await session.submit(member.id, "", reply=random.choice(lines)):
-                            session.focus, session.focus_until = member.id, time.monotonic() + 90
+                            _welcome(session, member.id)
                         return
                     if time.monotonic() >= deadline:
                         return
@@ -362,22 +385,31 @@ class VoiceConversation:
             await self.handle(ctx, parts)
         return True
 
+    def remote_room(self, ctx):
+        """The voice channel a request from outside voice means: one he can use and the person asking could join
+        themselves (a request must not send him into a room they cannot see), named like the text channel or the
+        only such room. None if that is not clear."""
+        candidates = []
+        for vc in getattr(ctx.guild, "voice_channels", ()):
+            permissions = vc.permissions_for(ctx.guild.me)
+            theirs = vc.permissions_for(ctx.author)
+            if (
+                permissions.view_channel and permissions.connect and permissions.speak
+                and theirs.view_channel and theirs.connect
+            ):
+                candidates.append(vc)
+        text_name = getattr(getattr(ctx, "channel", None), "name", "").casefold()
+        matching = [vc for vc in candidates if vc.name.casefold() == text_name]
+        if len(matching) == 1:
+            return matching[0]
+        return candidates[0] if len(candidates) == 1 else None
+
     async def handle(self, ctx, parts):
         action = parts[0]
         session = self.sessions.get(ctx.guild.id)
         channel = getattr(getattr(ctx.author, "voice", None), "channel", None)
         if action in {"start", "join"} and channel is None:
-            candidates = []
-            for vc in getattr(ctx.guild, "voice_channels", ()):
-                permissions = vc.permissions_for(ctx.guild.me)
-                if permissions.view_channel and permissions.connect and permissions.speak:
-                    candidates.append(vc)
-            text_name = getattr(getattr(ctx, "channel", None), "name", "").casefold()
-            matching = [vc for vc in candidates if vc.name.casefold() == text_name]
-            if len(matching) == 1:
-                channel = matching[0]
-            elif len(candidates) == 1:
-                channel = candidates[0]
+            channel = self.remote_room(ctx)
         admin = bool(
             ctx.author.id == self.owner_id or ctx.author.guild_permissions.manage_guild
         )

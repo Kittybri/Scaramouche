@@ -63,7 +63,7 @@ def _groq(monkeypatch, statuses):
         used.append(headers["Authorization"].split()[-1])
         status = statuses.pop(0)
         body = b'{"text": "Stop.", "segments": [{"text": "Stop.", "no_speech_prob": 0.01, "avg_logprob": -0.1}]}'
-        return _CM(NS(status=status, content=NS(read=AsyncMock(return_value=body))))
+        return _CM(NS(status=status, content=NS(read=AsyncMock(side_effect=[body, b""]))))
 
     monkeypatch.setattr("aiohttp.ClientSession", lambda **kwargs: _CM(NS(post=post)))
     return used
