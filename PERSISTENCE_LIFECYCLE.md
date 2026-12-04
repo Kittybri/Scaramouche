@@ -35,6 +35,8 @@ Required stages, in order, are:
 
 Each stage is idempotent and checkpointed only after success. A failure produces `RETRYABLE`, retains completed stage names, and does not claim that deletion finished. Repeating the existing reset confirmation resumes the same job and skips completed stages, including after restart. No aggressive remote retry loop is used. Completed ledger rows contain only minimal audit metadata and are pruned after 30 days.
 
+A deletion still waiting after 5 seconds for a save of the user's that was already under way deletes what is there at once, but records no stage as done, since that save may still land, and stays `RETRYABLE` with `writes_in_progress`. It runs again by itself, every stage, as soon as the last such save has ended; after a restart before then, the reset confirmation runs it again.
+
 `Memory.reset_user_local` and `Memory.reset_user_shared` are separately checkpointed. The original `reset_user` remains as a compatible wrapper. Shared bot-pair state in `bot_relationships` is global and is deliberately not user deletion data. Duo sessions initiated by the deleted user are removed; unrelated duo sessions remain.
 
 DM scene history deliberately uses the Discord user ID as its stable `scene_state.channel_id` key. Reset therefore removes the row whose channel key equals the user ID. Guild-channel scenes and other users' DM scenes are retained.
@@ -65,6 +67,6 @@ Face deletion increments the consent generation before removing every profile ow
 
 - Back up both SQLite files before a manual schema intervention.
 - Never delete or edit a `schema_migrations` row to force a production migration. Diagnose and repair the underlying schema instead.
-- A `RETRYABLE` deletion is incomplete. Restore the unavailable subsystem and use the user's reset confirmation again.
+- A `RETRYABLE` deletion is incomplete. Restore the unavailable subsystem and use the user's reset confirmation again. One left at `writes_in_progress` needs no repair: it runs again by itself, or with the reset confirmation after a restart.
 - Do not put personal content in migration logs, deletion logs, or audit records.
 - The shared schema remains additive and compatible with the current Wanderer generation; changes requiring a coordinated Wanderer release belong in a separate batch.

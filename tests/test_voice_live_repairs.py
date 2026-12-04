@@ -535,3 +535,19 @@ def test_the_line_being_voiced_counts_as_said_while_it_plays():
         assert s.echo_of_own_words("listen closely fool i will only say", playing_at[0])  # ...or just after
 
     asyncio.run(check())
+
+
+def test_a_line_kept_without_its_own_times_counts_from_when_his_last_line_ended():
+    """A line remembered without when it played (as before each line kept its own times) is judged by when his last
+    line stopped playing, which every line he plays moves on."""
+    async def check():
+        s = make_session(playback=NS(play=AsyncMock(return_value=True), stop=AsyncMock(),
+                                     vc=NS(is_playing=lambda: False), source=None))
+        s.active = True
+        s.recent_outputs.append("you dare call me a puppet")                             # no times of its own
+        assert not s.echo_of_own_words("you dare call me a puppet", time.monotonic())    # he has said nothing yet
+        assert await s.submit(1, "story", reply="Listen closely, fool.")
+        await asyncio.wait_for(s.response_task, 2)
+        assert s.echo_of_own_words("you dare call me a puppet", time.monotonic())        # just after his last line
+
+    asyncio.run(check())

@@ -1,6 +1,7 @@
 """Discoverable voice controls delegating to the existing session implementation."""
 import asyncio
 import contextlib
+import functools
 import json
 import logging
 import random
@@ -41,41 +42,49 @@ def mentions_as_names(message, text, name, partner_id=0):
     return text
 
 
-_BARE_INVITATION = re.compile(
+_BARE_INVITATION = (
     r"(?:(?:hey|ok|okay|so)\s+)?(?:please\s+)?(?:voice|vc)(?:\s+(?:voice|vc))*(?:\s+(?:the\s+)?(?:channel|chat|cahat|call))?"
-    r"(?:\s+(?:please|pls|now|time))?\s*[?!.]*"  # "voice voice channel": speech-to-text stutters
+    r"(?:\s+(?:please|pls|now|time))?"  # "voice voice channel": speech-to-text stutters
 )
 
 
 # A request asking HIM to come in, as the whole of what was said: "Scara, can you join voice chat?", "Scara, join
 # us in vc please". Join words anywhere in a sentence used to be enough, so "Scara, can Pearl join voice chat?",
 # "Scara, I asked Pearl to join voice chat" and "Scara, nobody wants you to join voice chat" brought him in too.
+_JOIN_LEAD = r"(?:(?:hey|ok|okay|so|yo|oh)\s+)*(?:please\s+)?"
 _JOIN_ASK = (
-    r"(?:(?:hey|ok|okay|so|yo|oh)\s+)*(?:please\s+)?"
-    r"(?:(?:can|could|will|would)\s+(?:you|u)\s+(?:please\s+)?|you\s+should\s+|(?:i\s+)?want\s+you\s+to\s+"
+    _JOIN_LEAD
+    + r"(?:(?:can|could|will|would)\s+(?:you|u)\s+(?:please\s+)?|you\s+should\s+|(?:i\s+)?want\s+you\s+to\s+"
     r"|i'd\s+like\s+you\s+to\s+|come\s+on\s+(?:and\s+)?|go\s+(?:and\s+)?)?"
     r"(?:join|hop\s+(?:in|into|on)|jump\s+(?:in|into|on)|come\s+(?:in|into|to|on|join|hop\s+in)|connect\s+to"
     r"|get\s+(?:in|into|on)|enter|start)"
     r"(?:\s+(?:us|me|in|on|to|into|the|our|my|this|a|your))*\s+"
 )
-_JOIN_AFTER = (
-    r"(?:\s+(?:with\s+(?:me|us)|please|pls|now|again|real\s+quick|for\s+a\s+(?:bit|while|sec)))*"
-    r"(?:\s+(?:and|so|because|cause)\b.*)?\s*[?!.]*"
+_JOIN_MORE = r"(?:\s+(?:with\s+(?:me|us)|please|pls|now|again|real\s+quick|for\s+a\s+(?:bit|while|sec)))*"
+_JOIN_REQUEST = _JOIN_ASK + r"(?:voice|vc)(?:\s+(?:voice|vc))*(?:\s+(?:channel|chat|cahat|call))?" + _JOIN_MORE
+_JOIN_CALL_REQUEST = _JOIN_ASK + r"(?:channel|call)" + _JOIN_MORE  # from a voice channel: theirs
+# What they say after the invitation may say why or what for ("and tell me what happened", "so we can talk"), but
+# not take it back ("and no, I changed my mind").
+_TAKEN_BACK = re.compile(
+    r"\b(?:no|nope|nah|don't|dont|do\s+not|never\s*mind|nvm|changed\s+my\s+mind|forget\s+(?:it|that)|jk"
+    r"|just\s+kidding|kidding|scratch\s+that|cancel)\b"
 )
-_JOIN_REQUEST = re.compile(
-    _JOIN_ASK + r"(?:voice|vc)(?:\s+(?:voice|vc))*(?:\s+(?:channel|chat|cahat|call))?" + _JOIN_AFTER
-)
-_JOIN_CALL_REQUEST = re.compile(_JOIN_ASK + r"(?:channel|call)" + _JOIN_AFTER)  # from a voice channel: theirs
 
 
-def _without_names(text, aliases):
-    for alias in aliases:
-        text = re.sub(r"\b" + re.escape(alias) + r"\b", " ", text)
-    return " ".join(re.sub(r"[,:;]", " ", text).split())
+@functools.cache
+def _asking(names, invitation, then):
+    """The invitation as the whole of what was said, with his name saying who is asked: opening it ("Scara, join vc",
+    "Hey Scara, can you hop into voice chat?") or closing it ("Join voice chat, Scara"). A name only in what they go
+    on to say is someone they talk about, not who they ask: "Join VC and tell Scara to come too", "Join VC so we can
+    talk about Scaramouche". then: whether something may follow it (the group "then")."""
+    name = "(?:" + "|".join(re.escape(alias) for alias in names) + ")"
+    after = (r"(?:\s+(?P<then>(?:and|so|because|cause)\b.*))?" if then else "") + r"\s*[?!.]*"
+    return (re.compile(_JOIN_LEAD + name + r"[?!.]*\s+(?:" + invitation + ")" + after),
+            re.compile("(?:" + invitation + r")[\s?!.]+" + name + _JOIN_MORE + after))
 
 
 def join_intent(text, name, in_voice=False):
-    """Require a short direct request naming exactly this character.
+    """Require a short direct request asking exactly this character to come in.
 
     in_voice: the person asking is in a voice channel, so "join (the) channel/call" can only mean theirs."""
     text = (text or "").lower().replace("’", "'").strip()
@@ -83,22 +92,20 @@ def join_intent(text, name, in_voice=False):
         return False
     self_names = ("scaramouche", "scara", "balladeer") if name.lower() == "scaramouche" else ("wanderer", "hatguy", "hat guy")
     other_names = ("wanderer", "hatguy", "hat guy") if name.lower() == "scaramouche" else ("scaramouche", "scara", "balladeer")
-    has_name = any(re.search(r"\b" + re.escape(alias) + r"\b", text) for alias in self_names)
-    if not has_name or any(re.search(r"\b" + re.escape(alias) + r"\b", text) for alias in other_names):
+    if any(re.search(r"\b" + re.escape(alias) + r"\b", text) for alias in other_names):
         return False
-    if re.search(r"\b(?:don't|dont|do not|not|never|stop|why|how|what|who|where|when|whether|does|did|explain|should i|can i|let me|i want to|i'm)\b", text):
-        return False
-    # "Scara, no voice chat please", "Scara, I can't join voice chat": a refusal, or about themselves
-    if re.search(r"\b(?:no|can't|cant|cannot|couldn't|won't|wont|i'll|i\s+(?:can|could|will|would|was|am|just|already))\b", text):
-        return False
-    request = _without_names(text, self_names)
-    return bool(
-        _JOIN_REQUEST.fullmatch(request)
-        # a bare "Scara, voice chat?" is a whole invitation; "Scara, voice chat ended." or "Scara, your voice chat was
-        # fun yesterday" is a remark about it
-        or _BARE_INVITATION.fullmatch(request)
-        or in_voice and _JOIN_CALL_REQUEST.fullmatch(request)
-    )
+    text = " ".join(re.sub(r"[,:;]", " ", text).split())
+    # Questions, refusals and remarks about the call ("Scara, how do I join voice chat?", "Scara, no voice chat
+    # please", "Scara, your voice chat was fun") are not one of these invitations.
+    invitations = [(_JOIN_REQUEST, True), (_BARE_INVITATION, False)]
+    if in_voice:
+        invitations.append((_JOIN_CALL_REQUEST, True))
+    for invitation, then in invitations:
+        for form in _asking(self_names, invitation, then):
+            match = form.fullmatch(text)
+            if match and not (then and _TAKEN_BACK.search(match.group("then") or "")):
+                return True
+    return False
 
 
 def leave_intent(text, name):

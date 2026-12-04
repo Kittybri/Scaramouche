@@ -945,6 +945,18 @@ def test_a_line_the_safety_check_flags_is_never_taken_for_go_on(monkeypatch):
     ("Hey Scara, can you hop into voice chat real quick?", False, True),
     ("Scara, I want you to join voice chat", False, True),
     ("Scara, join the call please", True, True),
+    # his name has to say who is asked: opening the invitation or closing it (ASTRA, 5358a95)
+    ("Join VC and tell Scara to come too.", False, False),
+    ("Join VC so we can talk about Scaramouche.", False, False),
+    ("Scara, join the voice channel and tell me what happened.", False, True),
+    ("Join voice chat, Scara.", False, True),
+    ("Join vc scara", False, True),
+    ("Scara, join vc so we can talk about Scaramouche", False, True),
+    ("Scara, join vc because I'm bored", False, True),              # their reason does not stop it
+    ("Scara, join vc and never mind, forget it", False, False),     # taken back
+    ("Voice chat, Scara?", False, True),
+    ("Voice chat ended, Scara", False, False),                      # a remark about it
+    ("Scara, voice chat so boring", False, False),                  # a bare invitation has nothing after it
 ])
 def test_he_joins_only_when_he_is_the_one_asked_to_come_in(text, in_voice, join):
     assert bool(join_intent(text, "scaramouche", in_voice=in_voice)) is join
@@ -1254,6 +1266,8 @@ def test_an_acknowledgement_counts_as_echo_only_just_after_it_played(monkeypatch
         assert await s._speak_interruption_acknowledgement(1, s.generation, s.epochs[1], clock.monotonic(),
                                                            "Tch. Fine.")
         assert s.echo_of_own_words("tch fine", clock.monotonic())             # just said: its echo
+        began, stopped = s.said_at["tch fine"]
+        assert began < stopped                                                # when it played, from its start
         offset[0] += 300
         await s.answer(1, "again", s.generation, s.epochs[1])                 # he says something else later
         assert not s.echo_of_own_words("tch fine", clock.monotonic())         # someone saying it now is talking
@@ -1369,5 +1383,694 @@ def test_a_warning_owed_during_a_long_reply_is_still_said_after_it(monkeypatch):
             await asyncio.sleep(0.05)
         await _stop(s, worker)
         assert " ".join(said) == CREDENTIAL_WARNING
+
+    asyncio.run(check())
+
+
+# ── ASTRA's review of 5358a95 ────────────────────────────────────────────────
+async def _until_finished(deletion, uid):
+    """The deletion runs again by itself once the writes it could not wait for are done: wait for that, briefly."""
+    for _ in range(250):
+        if not await deletion.is_pending(uid):
+            return
+        await asyncio.sleep(0.02)
+
+
+async def _kept_afterwards(deletion, memory, uid):
+    """Once their deletion is done, what they say next is theirs again: no deletion owed from before deletes it."""
+    async with deletion.writes(uid, deletion.write_epoch(uid)) as may_write:
+        assert may_write
+        await memory.add_message(uid, 44, "user", "hello again")
+    await asyncio.sleep(0.3)
+    assert _rows_about((memory.db_path,), uid)
+
+
+def _held_write(deletion, uid, save=None):
+    """A write of theirs under way, admitted before the deletion: (task, started, release)."""
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def write():
+        async with deletion.writes(uid, deletion.write_epoch(uid)) as may_write:
+            assert may_write
+            started.set()
+            await release.wait()
+            if save:
+                await save()
+
+    return asyncio.create_task(write()), started, release
+
+
+def _memory(tmp_path):
+    from memory import Memory
+
+    return Memory("audit", db_path=str(tmp_path / "audit.db"), shared_db_path=str(tmp_path / "shared.db"))
+
+
+def test_a_rerun_that_fails_stays_queued_and_their_later_messages_start_no_deletion(tmp_path):
+    """The deletion runs again once by itself. When that fails it stays queued for a retry, as any deletion does: it
+    used to start again at the end of each later write for them (each message they sent)."""
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        memory = _memory(tmp_path)
+        await memory.init()
+        runs = []
+
+        async def store(uid):
+            runs.append(uid)
+            if len(runs) == 2:
+                raise RuntimeError("store down")            # the rerun fails
+
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {"memory_local": memory.reset_user_local, "store": store})
+        deletion.settle_seconds = 0.1
+        saver, started, release = _held_write(deletion, 7)
+        await started.wait()
+        assert (await deletion.run(7)).pending_stage == "writes_in_progress"
+        release.set()
+        await saver
+        for _ in range(250):
+            if len(runs) == 2:
+                break
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(0.2)
+        assert len(runs) == 2 and await deletion.is_pending(7)   # ran again, failed: queued for a retry
+        async with deletion.writes(7, deletion.write_epoch(7)):     # handling their next message
+            pass
+        await asyncio.sleep(0.3)
+        assert len(runs) == 2                                       # ... starts no deletion
+        assert (await deletion.run(7)).complete                     # retried
+        await _kept_afterwards(deletion, memory, 7)
+
+    asyncio.run(check())
+
+
+def test_pressing_wipe_twice_while_a_write_holds_the_first_still_ends_complete(tmp_path):
+    """The second press can finish first; the first then left the deletion queued, and nothing ran it again."""
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        memory = _memory(tmp_path)
+        await memory.init()
+        entered, go, passes = asyncio.Event(), asyncio.Event(), []
+
+        async def slow(uid):
+            passes.append(uid)
+            if len(passes) == 1:                               # the first press, held in its stages
+                entered.set()
+                await go.wait()
+
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {"memory_local": memory.reset_user_local, "slow": slow})
+        deletion.settle_seconds = 0.1
+        saver, started, release = _held_write(deletion, 7)
+        await started.wait()
+        first = asyncio.create_task(deletion.run(7))           # cannot wait for the write: deletes, stays queued
+        await entered.wait()
+        release.set()
+        await saver
+        assert (await deletion.run(7)).complete                # the second press, with nothing under way
+        go.set()
+        assert (await first).pending_stage == "writes_in_progress"   # ... and the first records "queued" last
+        await _until_finished(deletion, 7)
+        assert not await deletion.is_pending(7)
+        await _kept_afterwards(deletion, memory, 7)
+
+    asyncio.run(check())
+
+
+def test_a_deferred_deletion_that_fails_a_stage_runs_every_stage_again(tmp_path):
+    """While a write may still save, no stage counts as done: this deletion failed a later stage, the write then
+    saved into what an earlier stage had cleared, and the next run skipped that stage."""
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        memory = _memory(tmp_path)
+        await memory.init()
+        failing = [True]
+
+        async def store(uid):
+            if failing:
+                failing.clear()
+                raise RuntimeError("store down")
+
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {"memory_local": memory.reset_user_local, "store": store})
+        deletion.settle_seconds = 0.1
+        saver, started, release = _held_write(
+            deletion, 7, lambda: memory.add_message(7, 44, "user", "said just before the deletion"))
+        await started.wait()
+        assert not (await deletion.run(7)).complete           # "store" failed
+        release.set()
+        await saver                                            # the save lands in what "memory_local" cleared
+        await _until_finished(deletion, 7)
+        assert not await deletion.is_pending(7)
+        assert _rows_about((memory.db_path,), 7) == {}
+
+    asyncio.run(check())
+
+
+def test_a_deferred_deletion_deletes_now_what_an_earlier_attempt_had_cleared_too(tmp_path):
+    """"Wiped" is true when it says so: a deletion that cannot wait for a write runs every stage at once, also one an
+    earlier failed attempt had finished (something saved since, by a path that does not wait for deletions)."""
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        memory = _memory(tmp_path)
+        await memory.init()
+        failing = [True]
+
+        async def store(uid):
+            if failing:
+                failing.clear()
+                raise RuntimeError("store down")
+
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {"memory_local": memory.reset_user_local, "store": store})
+        deletion.settle_seconds = 0.1
+        assert not (await deletion.run(7)).complete           # an earlier attempt: "memory_local" done, then failed
+        await memory.add_message(7, 44, "user", "saved since")
+        saver, started, release = _held_write(deletion, 7)
+        await started.wait()
+        assert (await deletion.run(7)).pending_stage == "writes_in_progress"   # the retry, a write under way
+        assert _rows_about((memory.db_path,), 7) == {}         # deleted now, not only once it runs again
+        release.set()
+        await saver
+        await _until_finished(deletion, 7)
+        assert not await deletion.is_pending(7)
+
+    asyncio.run(check())
+
+
+def test_a_write_still_running_when_the_deletion_stops_waiting_is_deleted_once_it_is_done(tmp_path):
+    """The deletion waited five seconds for a save already under way, then deleted and reported COMPLETE while that
+    save could still write; once it did, the deleted message was back."""
+    from memory import Memory
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        memory = Memory("audit", db_path=str(tmp_path / "audit.db"), shared_db_path=str(tmp_path / "shared.db"))
+        await memory.init()
+        await memory.add_message(7, 44, "user", "an older line")
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {"memory_local": memory.reset_user_local})
+        deletion.settle_seconds = 0.2                      # its five seconds, shortened
+        writing, finish = asyncio.Event(), asyncio.Event()
+
+        async def slow_save():
+            async with deletion.writes(7, deletion.write_epoch(7)) as may_write:
+                assert may_write
+                writing.set()
+                await finish.wait()                        # held well past the deletion's wait
+                await memory.add_message(7, 44, "user", "said just before the deletion")
+
+        saver = asyncio.create_task(slow_save())
+        await writing.wait()
+        result = await deletion.run(7)
+        assert not result.complete and result.pending_stage == "writes_in_progress"
+        assert await deletion.is_pending(7)                # still queued: nothing new is made for them meanwhile
+        assert _rows_about((memory.db_path,), 7) == {}     # what was there is gone already
+        finish.set()
+        await saver                                        # the held save lands...
+        await _until_finished(deletion, 7)                 # ...and the deletion runs again by itself
+        assert not await deletion.is_pending(7)
+        assert _rows_about((memory.db_path,), 7) == {}
+
+    asyncio.run(check())
+
+
+def test_a_write_that_ends_while_the_deletion_runs_is_deleted_too(tmp_path):
+    from memory import Memory
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        memory = Memory("audit", db_path=str(tmp_path / "audit.db"), shared_db_path=str(tmp_path / "shared.db"))
+        await memory.init()
+        finish, saved = asyncio.Event(), asyncio.Event()
+
+        async def wipe(uid):
+            await memory.reset_user_local(uid)
+            finish.set()                                   # the held save goes ahead while the deletion still runs
+            await saved.wait()
+
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {"memory_local": wipe})
+        deletion.settle_seconds = 0.1
+        writing = asyncio.Event()
+
+        async def slow_save():
+            async with deletion.writes(7, deletion.write_epoch(7)):
+                writing.set()
+                await finish.wait()
+                await memory.add_message(7, 44, "user", "said just before the deletion")
+            saved.set()
+
+        saver = asyncio.create_task(slow_save())
+        await writing.wait()
+        result = await deletion.run(7)
+        assert result.pending_stage == "writes_in_progress"   # it deleted while that save was still under way
+        await saver
+        await _until_finished(deletion, 7)
+        assert not await deletion.is_pending(7)
+        assert _rows_about((memory.db_path,), 7) == {}
+        await _kept_afterwards(deletion, memory, 7)
+
+    asyncio.run(check())
+
+
+def test_a_write_that_ends_while_the_deletion_runs_starts_no_second_one_beside_it(tmp_path):
+    """The deletion still running runs again itself once it is done. A second one started beside it, when the write
+    ended, could leave the deletion owing a rerun that then deleted what they said next."""
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        memory = _memory(tmp_path)
+        await memory.init()
+        runs, hold = [], asyncio.Event()
+
+        async def wipe(uid):
+            runs.append(uid)
+            await memory.reset_user_local(uid)
+            if len(runs) == 1:
+                await hold.wait()                          # the first deletion is still deleting
+
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {"memory_local": wipe})
+        deletion.settle_seconds = 0.1
+        write, started, release = _held_write(deletion, 7)
+        await started.wait()
+        first = asyncio.create_task(deletion.run(7))
+        while not runs:
+            await asyncio.sleep(0.01)
+        release.set()
+        await write                                        # the write it could not wait for ends meanwhile
+        await asyncio.sleep(0.2)
+        assert len(runs) == 1                              # nothing runs beside it
+        hold.set()
+        assert (await first).pending_stage == "writes_in_progress"
+        await _until_finished(deletion, 7)                 # it runs again once it is done
+        assert len(runs) == 2 and not await deletion.is_pending(7)
+        await _kept_afterwards(deletion, memory, 7)
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("finished", [True, False])
+def test_the_wipe_button_answers_at_once_and_says_when_the_rest_follows_by_itself(runtime, monkeypatch, finished):
+    """Discord drops a button answer that takes more than three seconds, and the deletion may wait five for a save
+    already under way: the button now acknowledges first."""
+    async def check():
+        order = []
+        result = NS(complete=finished, pending_stage="" if finished else "writes_in_progress")
+
+        async def run(uid):
+            order.append("run")
+            return result
+
+        monkeypatch.setattr(runtime, "PRIVACY_DELETION", NS(run=run))
+        view = runtime.ResetView(7)
+        interaction = NS(
+            user=NS(id=7),
+            response=NS(defer=AsyncMock(side_effect=lambda *a, **k: order.append("defer")),
+                        is_done=lambda: "defer" in order, edit_message=AsyncMock(), send_message=AsyncMock()),
+            edit_original_response=AsyncMock(),
+            followup=NS(send=AsyncMock()),
+        )
+        await view.confirm.callback(interaction)
+        assert order == ["defer", "run"]
+        content = interaction.edit_original_response.call_args.kwargs["content"]
+        if finished:
+            assert content in {"...Gone. Good.", "Erased.", "Wiped."} and view.confirm.disabled
+        else:
+            assert "again by itself" in content                # not "press retry after the subsystem recovers"
+
+    asyncio.run(check())
+
+
+def test_a_wipe_that_fails_after_the_button_answered_still_says_so(runtime, monkeypatch):
+    """Once answered, the failure notice goes as a follow-up: a second answer to the same press is refused."""
+    async def check():
+        async def run(uid):
+            raise RuntimeError("database is locked")
+
+        monkeypatch.setattr(runtime, "PRIVACY_DELETION", NS(run=run))
+        monkeypatch.setattr(runtime, "log_error", lambda *a, **k: None)
+        answered = []
+        interaction = NS(
+            user=NS(id=7),
+            response=NS(defer=AsyncMock(side_effect=lambda *a, **k: answered.append(True)),
+                        is_done=lambda: bool(answered),
+                        send_message=AsyncMock(side_effect=RuntimeError("already answered"))),
+            edit_original_response=AsyncMock(),
+            followup=NS(send=AsyncMock()),
+        )
+        await runtime.ResetView(7).confirm.callback(interaction)
+        interaction.followup.send.assert_awaited_once()
+        assert "did not finish cleanly" in interaction.followup.send.call_args.args[0]
+        assert interaction.followup.send.call_args.kwargs.get("ephemeral")
+
+    asyncio.run(check())
+
+
+def test_a_voice_reply_held_up_before_saving_their_profile_brings_nothing_back(monkeypatch, tmp_path):
+    """Paused in upsert_user after the privacy check, a voice reply recreated their users, user_preferences and
+    shared_users rows after their deletion had finished, and still passed their words to the reply generator."""
+    from memory import Memory
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        service, ctx, _ = _started_voice(monkeypatch)
+        memory = Memory("audit", db_path=str(tmp_path / "audit.db"), shared_db_path=str(tmp_path / "shared.db"))
+        await memory.init()
+        await memory.upsert_user(1, "test", "Test")
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {
+            "memory_local": memory.reset_user_local, "memory_shared": memory.reset_user_shared,
+        })
+        deletion.settle_seconds = 0.2
+        service.privacy = deletion
+        upserting, go_on = asyncio.Event(), asyncio.Event()
+        real_upsert = memory.upsert_user
+
+        async def held_upsert(*args, **kwargs):
+            upserting.set()
+            await go_on.wait()
+            return await real_upsert(*args, **kwargs)
+
+        try:
+            await service.command(ctx, "start")
+            service.mem = memory
+            memory.upsert_user = held_upsert
+            session = service.sessions[5]
+            reply = asyncio.create_task(session.respond(1, "Scaramouche, my secret plan is to win.", "Voice context"))
+            await upserting.wait()
+            await deletion.run(1)
+            paths = (memory.db_path, memory.shared_db_path)
+            assert _rows_about(paths, 1) == {}               # their data is gone
+            go_on.set()
+            assert await reply == ""                          # the reply is dropped...
+            service.respond.assert_not_awaited()              # ...before their words reach the reply generator
+            await _until_finished(deletion, 1)
+            assert not await deletion.is_pending(1)
+            assert _rows_about(paths, 1) == {}                # and their account was not made again
+        finally:
+            await service.close()
+            await service.bot.close()
+
+    asyncio.run(check())
+
+
+def test_effects_decided_after_their_deletion_save_nothing(runtime, monkeypatch, tmp_path):
+    """The 4% inside-joke check: its classifier answered after their deletion had finished, and the joke was saved
+    locally and in the shared database. The nicknames and the callback memory beside it went the same way."""
+    from interaction_policy import InteractionContext
+    from memory import Memory
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        memory = Memory("audit", db_path=str(tmp_path / "audit.db"), shared_db_path=str(tmp_path / "shared.db"))
+        await memory.init()
+        await memory.upsert_user(7, "seven", "Seven")
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {
+            "memory_local": memory.reset_user_local, "memory_shared": memory.reset_user_shared,
+        })
+        monkeypatch.setattr(runtime, "mem", memory)
+        monkeypatch.setattr(runtime, "PRIVACY_DELETION", deletion)
+        monkeypatch.setattr(runtime.random, "random", lambda: 0.0)          # every optional effect comes up
+        classifying, answer = asyncio.Event(), asyncio.Event()
+
+        async def classifier(prompt, max_tokens=200):
+            classifying.set()
+            await answer.wait()
+            return "YES" if "inside joke" in prompt else "Little Menace"
+
+        monkeypatch.setattr(runtime, "qai", classifier)
+        interaction = InteractionContext(user_id=7, channel_id=44)
+        interaction.privacy_epoch = deletion.write_epoch(7)
+        user = {"affection": 60, "mood": -9, "conflict_open": True, "conflict_summary": "the broken promise"}
+        prepared = NS(user_id=7, channel_id=44, user=user,
+                      content="that time you fell into the fountain was legendary")
+        effects = asyncio.create_task(
+            runtime._apply_post_response_effects(NS(author=NS(display_name="Seven")), interaction, prepared)
+        )
+        await classifying.wait()
+        assert (await deletion.run(7)).complete
+        paths = (memory.db_path, memory.shared_db_path)
+        assert _rows_about(paths, 7) == {}
+        await memory.upsert_user(7, "seven", "Seven")  # they talk again afterwards: an account of theirs, new
+        answer.set()
+        await effects
+        assert set(_rows_about(paths, 7)) == {"users", "shared_users"}   # the new account: no joke came back
+        user = await memory.get_user(7)
+        assert not (user.get("affection_nick") or user.get("grudge_nick") or user.get("callback_memory"))
+
+    asyncio.run(check())
+
+
+def _dispatching(runtime, monkeypatch, memory, deletion, routed):
+    """The real _dispatch_message with what it calls out to stubbed: messages from person 7 go to `routed`."""
+    monkeypatch.setattr(runtime.bot._connection, "user", NS(id=999, bot=True), raising=False)
+    monkeypatch.setattr(runtime, "mem", memory)
+    monkeypatch.setattr(runtime, "PRIVACY_DELETION", deletion)
+    monkeypatch.setattr(runtime.bot, "get_context",
+                        AsyncMock(return_value=NS(command=None, prefix=None, invoked_with=None, valid=False)))
+    monkeypatch.setattr(runtime, "VOICE_COMMANDS",
+                        NS(maybe_leave=AsyncMock(return_value=False), maybe_join=AsyncMock(return_value=False)))
+    monkeypatch.setattr(runtime, "HOME", NS(natural_proposal=AsyncMock(return_value=None)))
+    monkeypatch.setattr(runtime, "_interaction_session", AsyncMock(return_value=("", None)))
+    monkeypatch.setattr(runtime, "_on_message_routed", routed)
+
+
+def test_a_message_while_a_deletion_waits_is_refused_as_during_a_pending_one(runtime, monkeypatch, tmp_path):
+    """In its first seconds, while it waits for a write already under way, a deletion is not recorded as pending
+    yet: a message then was answered like any other."""
+    from privacy_deletion import PrivacyDeletionCoordinator
+    from test_audit_fixes import _guild_message
+
+    async def check():
+        memory = _memory(tmp_path)
+        await memory.init()
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {"memory_local": memory.reset_user_local})
+        deletion.settle_seconds = 5.0
+        routed = AsyncMock()
+        _dispatching(runtime, monkeypatch, memory, deletion, routed)
+        saver, started, release = _held_write(deletion, 7)
+        await started.wait()
+        wiping = asyncio.create_task(deletion.run(7))
+        await asyncio.sleep(0.05)
+        assert not await deletion.is_pending(7)              # waiting: nothing recorded yet
+        runtime._processed_msgs.discard(8102)
+        message = _guild_message(runtime, 8102, "Scaramouche, remember my plan", mentions=[runtime.bot._connection.user])
+        await runtime._dispatch_message(message)
+        routed.assert_not_awaited()
+        assert "deletion is still pending" in message.reply.call_args.args[0]
+        release.set()
+        await saver
+        assert (await wiping).complete
+
+    asyncio.run(check())
+
+
+def test_a_message_whose_handling_failed_holds_up_no_later_deletion(runtime, monkeypatch, tmp_path):
+    """Its write ends with the handling, also when that fails: an error kept with its traceback (as by a log
+    handler) used to keep the write open, and every later deletion of theirs waited for it and stayed unfinished."""
+    from privacy_deletion import PrivacyDeletionCoordinator
+    from test_audit_fixes import _guild_message
+
+    async def check():
+        memory = _memory(tmp_path)
+        await memory.init()
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {"memory_local": memory.reset_user_local})
+        deletion.settle_seconds = 0.2
+
+        async def routed(message, interaction):
+            raise RuntimeError("the reply failed")
+
+        _dispatching(runtime, monkeypatch, memory, deletion, routed)
+        runtime._processed_msgs.discard(8103)
+        message = _guild_message(runtime, 8103, "Scaramouche, hi", mentions=[runtime.bot._connection.user])
+        with pytest.raises(RuntimeError) as failed:
+            await runtime._dispatch_message(message)
+        assert (await deletion.run(7)).complete, failed.value
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("another_write", [False, True])
+def test_the_deletion_runs_again_only_once_no_write_of_theirs_is_under_way(tmp_path, another_write):
+    """Not while the write it could not wait for still runs, nor when another write of theirs began just as it was
+    about to run again: it waits for those instead of running, and deferring, once more."""
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        memory = _memory(tmp_path)
+        await memory.init()
+        passes = []
+
+        async def count(uid):
+            passes.append(uid)
+
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {"memory_local": memory.reset_user_local, "count": count})
+        deletion.settle_seconds = 0.1
+        started, first, second = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def write():
+            async with deletion.writes(7, deletion.write_epoch(7)):
+                started.set()
+                await first.wait()
+            if another_write:
+                async with deletion.writes(7, deletion.write_epoch(7)):   # begins right as the first ends
+                    await second.wait()
+
+        writing = asyncio.create_task(write())
+        await started.wait()
+        assert (await deletion.run(7)).pending_stage == "writes_in_progress"
+        await asyncio.sleep(0.4)                                # the write runs on, longer than the deletion waits
+        first.set()
+        await asyncio.sleep(0.4)
+        second.set()
+        await writing
+        await _until_finished(deletion, 7)
+        assert not await deletion.is_pending(7)
+        assert len(passes) == 2                                 # once while it was under way, once after
+
+    asyncio.run(check())
+
+
+def test_whatever_handling_their_message_saves_is_deleted_with_their_data(runtime, monkeypatch, tmp_path):
+    """Every part of answering a message counts for the deletion, not only the saves that check for one: what a
+    deletion could not wait for is deleted again once the message has been handled."""
+    from memory import Memory
+    from privacy_deletion import PrivacyDeletionCoordinator
+    from test_audit_fixes import _guild_message
+
+    async def check():
+        memory = Memory("audit", db_path=str(tmp_path / "audit.db"), shared_db_path=str(tmp_path / "shared.db"))
+        await memory.init()
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {
+            "memory_local": memory.reset_user_local, "memory_shared": memory.reset_user_shared,
+        })
+        deletion.settle_seconds = 0.2
+        monkeypatch.setattr(runtime.bot._connection, "user", NS(id=999, bot=True), raising=False)
+        monkeypatch.setattr(runtime, "mem", memory)
+        monkeypatch.setattr(runtime, "PRIVACY_DELETION", deletion)
+        monkeypatch.setattr(runtime.bot, "get_context",
+                            AsyncMock(return_value=NS(command=None, prefix=None, invoked_with=None, valid=False)))
+        monkeypatch.setattr(runtime, "VOICE_COMMANDS",
+                            NS(maybe_leave=AsyncMock(return_value=False), maybe_join=AsyncMock(return_value=False)))
+        monkeypatch.setattr(runtime, "HOME", NS(natural_proposal=AsyncMock(return_value=None)))
+        monkeypatch.setattr(runtime, "_interaction_session", AsyncMock(return_value=("", None)))
+        handling, finish = asyncio.Event(), asyncio.Event()
+
+        async def routed(message, interaction):
+            handling.set()
+            await finish.wait()                                      # a slow reply
+            await memory.add_message(7, 20, "user", message.content)  # a save that never checks for a deletion
+
+        monkeypatch.setattr(runtime, "_on_message_routed", routed)
+        runtime._processed_msgs.discard(8101)
+        message = _guild_message(runtime, 8101, "Scaramouche, my secret plan is to win",
+                                 mentions=[runtime.bot._connection.user])
+        dispatch = asyncio.create_task(runtime._dispatch_message(message))
+        await handling.wait()
+        assert not (await deletion.run(7)).complete                  # it leaves the rest until the message is handled
+        finish.set()
+        await dispatch
+        await _until_finished(deletion, 7)
+        assert not await deletion.is_pending(7)
+        assert _rows_about((memory.db_path, memory.shared_db_path), 7) == {}
+
+    asyncio.run(check())
+
+
+def _a_line_playing(respond_with):
+    """A session in the middle of saying `respond_with` to Kit, and the event that lets it finish."""
+    playing, finish = asyncio.Event(), asyncio.Event()
+
+    async def play(audio):
+        playing.set()
+        await finish.wait()
+        return True
+
+    s = make_session(playback=NS(play=play, stop=AsyncMock(), vc=NS(is_playing=lambda: False), source=None),
+                     respond=AsyncMock(return_value=respond_with))
+    s.active = True
+    return s, playing, finish
+
+
+def test_their_words_transcribed_late_are_not_taken_for_the_line_he_began_since():
+    """Transcription can come in after he has begun his next line. Pearl said those words before he began it, so they
+    are not its echo: only the end of each line was compared with when someone spoke, and a line still playing
+    matched any transcript at all (ASTRA, 5358a95)."""
+    async def check():
+        s, playing, finish = _a_line_playing("Whatever you say then, fool.")
+        s.stt = NS(transcribe=AsyncMock(side_effect=["Whatever you say then, fool.", "Whatever you say then, you fool.",
+                                                     "Whatever you say then, fool."]))
+        reply = asyncio.create_task(s.answer(1, "hello", s.generation, s.epochs[1]))
+        await asyncio.wait_for(playing.wait(), 5)
+        began = s.said_at["whatever you say then fool"][0]
+        worker = asyncio.create_task(s.transcribe_loop())
+
+        async def heard(count):
+            for _ in range(250):
+                if s.metrics["stt_success"] >= count:
+                    return
+                await asyncio.sleep(0.02)
+
+        try:
+            s.enqueue(Utterance(2, b"pcm", began - 4, began - 1))        # said before his line began: exactly
+            s.enqueue(Utterance(2, b"pcm", began - 4, began - 1))        # ... and loosely
+            await heard(2)
+            assert s.metrics["stt_success"] == 2
+            assert s.metrics["echo_dropped"] == 0
+            s.enqueue(Utterance(2, b"pcm", began + 0.1, began + 1.5))    # her microphone picking it up as it plays
+            await heard(3)
+            assert s.metrics["echo_dropped"] == 1
+        finally:
+            finish.set()
+            worker.cancel()
+            await asyncio.gather(worker, reply, return_exceptions=True)
+
+    asyncio.run(check())
+
+
+def test_only_audio_during_a_line_or_just_after_it_can_be_its_echo():
+    """Each line against when the caller's audio began and ended, with the three seconds after it stops."""
+    async def check():
+        s, playing, finish = _a_line_playing("Whatever you say then, fool.")
+        reply = asyncio.create_task(s.answer(1, "hello", s.generation, s.epochs[1]))
+        await asyncio.wait_for(playing.wait(), 5)
+        line = "whatever you say then fool"
+        began = s.said_at[line][0]
+        assert not s.echo_of_own_words(line, began - 4, began - 1)                         # before it: exactly
+        assert not s.echo_of_own_words("whatever you say then you fool", began - 4, began - 1)   # ... or loosely
+        assert s.echo_of_own_words(line, began - 0.5, began + 0.5)                         # running into it
+        assert s.echo_of_own_words("whatever you say then you fool", began + 0.1, began + 1)
+        finish.set()
+        await reply
+        stopped = s.said_at[line][1]
+        assert s.echo_of_own_words(line, stopped + 2, stopped + 3)                         # just after it
+        assert not s.echo_of_own_words(line, stopped + 4, stopped + 5)                     # later: talking
+        assert not s.echo_of_own_words("whatever you say then you fool", stopped + 1, stopped + 2)  # loosely: only during
+
+    asyncio.run(check())
+
+
+def test_a_loose_match_counts_only_for_speech_heard_while_he_spoke():
+    """Exact repeats count for three seconds after a line; a loose match only while he was speaking. Whether he was
+    speaking used to be read from his state when the transcript came in: a later line playing by then counted."""
+    async def check():
+        s = make_session()
+        s.remember_said("whatever you say then fool", 100.0, 102.0)
+        s.remember_said("try again", 106.0, None)                     # playing now
+        s.state = session_module.State.BOT_SPEAKING
+        assert s.echo_of_own_words("whatever you say then fool", 103.0, 104.0)          # exactly, just after
+        assert not s.echo_of_own_words("whatever you say then you fool", 103.0, 104.0)  # loosely, not while he spoke
+        assert s.echo_of_own_words("whatever you say then you fool", 101.0, 103.0)      # loosely, while he spoke
+
+    asyncio.run(check())
+
+
+def test_while_he_says_one_line_someone_loosely_quoting_an_older_one_is_talking():
+    """The loose match compares what was heard only with the lines it could be the echo of, not with every line he
+    remembers."""
+    async def check():
+        s = make_session()
+        s.remember_said("whatever you say then fool", 100.0, 102.0)
+        s.remember_said("try again", 106.0, None)                     # playing now
+        assert not s.echo_of_own_words("whatever you say then you fool", 107.0, 109.0)  # quoting the older line
+        assert s.echo_of_own_words("try again", 107.0, 109.0)
 
     asyncio.run(check())

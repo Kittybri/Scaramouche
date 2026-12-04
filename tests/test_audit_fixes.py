@@ -282,7 +282,10 @@ def _guild_message(runtime, mid, content, *, mentions=()):
 @async_test
 async def test_no_unprompted_replies_to_messages_not_aimed_at_the_bot(runtime, monkeypatch):
     monkeypatch.setattr(runtime.bot, "get_context", AsyncMock(return_value=NS(command=None, prefix=None, invoked_with=None, valid=False)))
-    monkeypatch.setattr(runtime, "PRIVACY_DELETION", NS(is_pending=AsyncMock(return_value=False), write_epoch=lambda uid: 0))
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    monkeypatch.setattr(runtime, "PRIVACY_DELETION", NS(is_pending=AsyncMock(return_value=False), write_epoch=lambda uid: 0,
+                                                        writes=PrivacyDeletionCoordinator(":memory:", {}).writes))
     monkeypatch.setattr(runtime, "VOICE_COMMANDS", NS(maybe_leave=AsyncMock(return_value=False), maybe_join=AsyncMock(return_value=False)))
     monkeypatch.setattr(runtime, "HOME", NS(natural_proposal=AsyncMock(return_value=None)))
     priority = AsyncMock()

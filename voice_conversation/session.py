@@ -638,33 +638,37 @@ class Session:
             + "\n".join(lines) + "\nCALL_TRANSCRIPT_END"
         )
 
-    def echo_of_own_words(self, normalized, started):
+    def echo_of_own_words(self, normalized, started, ended=None):
         """Someone's microphone picking up the bot's own voice from their loudspeaker.
 
         An exact repeat of a recent line always counts. Whisper seldom writes echo exactly as the line was written,
         and one stretch of echo often runs across two lines, so an utterance that began while the bot was speaking
         and is almost word for word what it just said counts too. Answering that made the bot talk to itself.
+
+        started, ended: when their audio began and ended (ended None: until now). A line's echo can only be in audio
+        heard while it played, or in the ECHO_TAIL_S after it stopped. A transcript can come in after he has begun
+        his next line: what they said before that line began is not its echo.
         """
         if not normalized:
             return False
-        speaking_then = self.state == State.BOT_SPEAKING or started <= self.spoke_until
+        until = time.monotonic() if ended is None else ended
 
-        def near(line):
-            # that line was playing when they began, or had just finished; a line without its own times is
-            # judged by the last line's
+        def heard_with(line, tail):
+            # their audio overlaps that line as it played, or the `tail` seconds after it stopped; a line without its
+            # own times is judged by the last line's
             if line not in self.said_at:
-                return speaking_then or started <= self.spoke_until + ECHO_TAIL_S
-            ended = self.said_at[line][1]
-            return ended is None or started <= ended + ECHO_TAIL_S
+                return self.state == State.BOT_SPEAKING or started <= self.spoke_until + tail
+            began, stopped = self.said_at[line]
+            return began <= until and (stopped is None or started <= stopped + tail)
 
         # An exact repeat counts while he speaks it or just after; someone saying his words five minutes later is
         # talking, not his loudspeaker echo.
-        if normalized in self.recent_outputs and near(normalized):
+        if normalized in self.recent_outputs and heard_with(normalized, ECHO_TAIL_S):
             return True
         heard = normalized.split()
-        if len(heard) < 4 or not speaking_then:
+        if len(heard) < 4 or not any(heard_with(line, 0) for line in self.recent_outputs):  # spoken while he spoke
             return False
-        said = " ".join(line for line in self.recent_outputs if near(line)).split()
+        said = " ".join(line for line in self.recent_outputs if heard_with(line, ECHO_TAIL_S)).split()
         matcher = SequenceMatcher(None, heard, said, autojunk=False)
         return sum(block.size for block in matcher.get_matching_blocks()) >= 0.8 * len(heard)
 
@@ -878,7 +882,7 @@ class Session:
             )
             # Acoustic echo from a participant's loudspeaker is still human-attributed.
             normalized = re.sub(r"\W+", " ", text.lower()).strip()
-            if self.echo_of_own_words(normalized, utterance.started):
+            if self.echo_of_own_words(normalized, utterance.started, utterance.ended):
                 self.metrics["echo_dropped"] += 1
                 self.decision("discarded_echo", uid)
                 continue
@@ -1136,6 +1140,7 @@ class Session:
         self.state = State.BOT_SPEAKING
         self.metrics["first_audio_ms"] = round((time.monotonic() - start) * 1000)
         self._acknowledgement_playing = True
+        began = time.monotonic()  # when it played, for its echo
         try:
             delivered = await asyncio.wait_for(
                 self.playback.play(audio), _INTERRUPT_ACK_PLAYBACK_TIMEOUT
@@ -1151,7 +1156,7 @@ class Session:
         self.metrics["spoken_chunks"] += 1
         self.decision("playback_completed", uid)
         self.spoke_until = time.monotonic()
-        self.remember_said(re.sub(r"\W+", " ", line.lower()).strip(), self.spoke_until, self.spoke_until)
+        self.remember_said(re.sub(r"\W+", " ", line.lower()).strip(), began, self.spoke_until)
         self.note_line(None, line)
         self.keep_attention(uid)
         await self.remember(uid, line)

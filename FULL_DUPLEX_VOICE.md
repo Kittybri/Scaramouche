@@ -86,7 +86,11 @@ text must be put to him and ask him to come in, as the whole message ("Scara, jo
 voice chat?", "Scara, join us in vc please", or the bare "Scara, voice chat?"); someone else joining ("Scara, can
 Pearl join voice chat?", "Scara, I asked Pearl to join the call"), a remark ("Scara, voice chat ended", "Scara,
 your voice chat was fun yesterday"), a refusal ("Scara, no voice chat please", "Scara, nobody wants you to join
-voice chat") or a statement about themselves ("I can't join voice chat") is not one. Asked from outside voice, he picks only a room the person asking could join themselves.
+voice chat") or a statement about themselves ("I can't join voice chat") is not one. His name has to say who is
+asked, opening the invitation or closing it ("Join voice chat, Scara"): a name only in what they go on to say is
+someone they talk about ("Join VC and tell Scara to come too", "Join VC so we can talk about Scaramouche"). What
+follows the invitation may say why or what for ("Scara, join the voice channel and tell me what happened"), but not
+take it back ("Scara, join vc and no, I changed my mind"). Asked from outside voice, he picks only a room the person asking could join themselves.
 The bounded participant limit remains enforced. `!voice on/off` controls voice-note
 output when there is no live session; during a live session, `!voice off` is a
 legacy alias that ends the whole session, not a per-person setting.
@@ -183,8 +187,12 @@ look it up"), else the sentence just before it, and of either only the clause ne
 remark about themselves ("My appointment is at noon, what's the weather in Kyoto? Look it up." looks up only the
 weather). When that is not clear ("Look it up." on its own, a remark about themselves just before it, or something
 they ruled out), nothing is searched and he asks what they want looked up instead of guessing. A query stops at a
-remark or a reason of their own ("tomorrow's weather, my appointment is at noon", "tomorrow's weather because I'm
-going out") but not inside a number or a name ("3.5 miles", "Seattle, Washington").
+remark or a reason of their own, also one joined on with "and" or "so" ("tomorrow's weather, my appointment is at
+noon", "the weather, and my appointment is at noon", "tomorrow's weather because I'm going out", "the weather so I
+know what to wear"), and at a refusal, also a polite one ("the weather, please don't include my address"), but not
+inside a number or a name ("3.5 miles", "Seattle, Washington") or at an "and" of the query ("flights to Kyoto and
+Osaka"); his name is not part of it ("Look up the weather, Scara"). The subject of "look it up" is cut the same way,
+and his name alone is no subject ("Scara, my appointment is at noon. Look it up." asks what to look up).
 Before text-to-speech, links (a Markdown link keeps its text), mentions, markdown, numbered-list markers and
 bullets and emoji are removed, "2 * 3" is read as "2 times 3", and the reply is cut within 300 characters (short),
 600 (a few sentences) or 1400 (a story): at the last whole sentence that fits, else the last clause break, else a
@@ -228,13 +236,20 @@ theirs still queued or being transcribed, and a warning he still owed them, so i
 deletion. A reply that was already being made for them when their deletion started (a voice reply keeps being
 generated after the call cancels it) saves nothing of theirs afterwards: not their message, mood or milestones,
 and not what he says to them; this holds for text replies too. The deletion waits up to 5 seconds for a save
-already under way, so that it is deleted with the rest, and while it runs (or is left unfinished) nothing new is
-made for them in the call.
+already under way, so that it is deleted with the rest. A save still under way after that: the deletion deletes
+everything there is, stays queued, and runs again by itself once that save is done (the wipe button says so). Such
+a save is the handling of a text message, from when it arrives until its reply and effects (inside jokes,
+nicknames, a callback memory) are done, and a voice reply, from when he starts making it. While a deletion runs or
+is left unfinished, nothing new is made or saved for them, in the call or in text. If the bot restarts before the
+deletion has run again, it stays queued until they confirm the wipe again (`!forget all`).
 
 Self/other-bot identity filtering prevents bot-to-bot STT loops. A small exact-text
 echo guard also rejects repeated output while that line plays or within 3 seconds after it ended (someone saying
 his words later is talking, not echo, also once he has said something else since), never a line whose playback did
-not start (including one Discord refused to play), and a line cut short for 3 seconds from when it stopped. It is not full acoustic echo cancellation;
+not start (including one Discord refused to play), and a line cut short for 3 seconds from when it stopped. A near
+match (misheard, or across two of his lines) counts only for speech heard while he spoke. Both compare when that
+speech began and ended with when each line played: a transcript that comes in after he has begun a line is not that
+line's echo when they said it before the line began. It is not full acoustic echo cancellation;
 use headphones, particularly when both bots are present. Deliberate duo sessions
 remain under their existing orchestration. Lullaby will not autojoin an occupied
 bot connection. Soundboard playback does not terminate receive.

@@ -541,15 +541,27 @@ class VoiceConversation:
 
                 async def respond(uid, text, extra):
                     privacy = self.privacy
-                    epoch = privacy.write_epoch(uid) if privacy else None
+                    if not privacy:
+                        return await make_reply(uid, text, extra, None)
+                    epoch = privacy.write_epoch(uid)
+                    # Making this reply counts as one write for their deletion, as answering a text message does:
+                    # a deletion that starts meanwhile waits for it, or deletes again once it is done. Held up in
+                    # upsert_user, a reply used to make their account again after the deletion had finished.
+                    async with privacy.writes(uid, epoch) as admitted:
+                        if not admitted or await privacy.is_pending(uid):
+                            # as in text chat: while their deletion is unfinished nothing new is made or saved for them
+                            return ""
+                        return await make_reply(uid, text, extra, epoch)
+
+                async def make_reply(uid, text, extra, epoch):
+                    privacy = self.privacy
                     member = ctx.guild.get_member(uid)
                     if not member or uid not in session.participants:
                         return ""
-                    if privacy and (privacy.deleting(uid) or await privacy.is_pending(uid)):
-                        # as in text chat: while their deletion is unfinished nothing new is made or saved for them
-                        return ""
                     await self.mem.upsert_user(uid, str(member), member.display_name)
                     user = await self.mem.get_user(uid) or {}
+                    if privacy and privacy.write_epoch(uid) != epoch:
+                        return ""  # deleted meanwhile: their words no longer go on to the reply generator
                     # The session marks a live voice reply (its length, and what was said aloud in the call): the
                     # reply pipeline then answers as speech instead of as a text-chat message.
                     voice_call = None

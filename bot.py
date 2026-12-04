@@ -6,7 +6,7 @@ import discord
 from discord.ext import commands, tasks
 import aiohttp
 from groq import Groq, GroqError
-import os, re, random, asyncio, io, time, logging, json, sqlite3
+import os, re, random, asyncio, io, time, logging, json, sqlite3, contextlib
 from urllib.parse import quote_plus
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -1982,9 +1982,15 @@ _VOICE_REFUSED = re.compile(r"\b(?:don't|dont|do\s+not|never|no\s+need|not)\b", 
 # separate remark of their own ("tomorrow's weather, my appointment is at noon"); not inside a name ("Seattle,
 # Washington").
 _QUERY_STOP = re.compile(
-    r",?\s*\b(?:but|except|although|though|because)\b|,?\s*\band\s+(?=(?:don't|dont|do\s+not|not|never)\b)"
+    r",?\s*\b(?:but|except|although|though|because)\b"
+    # a refusal, also a polite one: "the weather and don't include my address", "the weather, please don't ..."
+    r"|,?\s*\band\s+(?=(?:please\s+)?(?:don't|dont|do\s+not|not|never)\b)"
     r"|,\s*(?=(?:don't|dont|do\s+not|not|never|no)\b)"
-    r"|,\s*(?=(?:my|i|i'm|i'll|i've|i'd|we|we're|our|it's|that's|there's|he|she|they|also|btw)\b)"
+    r"|\s+(?=please\s+(?:don't|dont|do\s+not|not|never)\b)"
+    # a remark of their own, also one joined on: "the weather, and my appointment is at noon", "the weather so I
+    # know what to wear"; not "flights to Kyoto and Osaka"
+    r"|,\s*(?:(?:and|so)\s+)?(?=(?:my|i|i'm|i'll|i've|i'd|we|we're|our|it's|that's|there's|he|she|they|also|btw)\b)"
+    r"|\s+(?:and|so)\s+(?=(?:my|i|i'm|i'll|i've|i'd|we|we're|we've|our)\b)"
     # their reason is not part of it: "tomorrow's weather, because my appointment is at noon", "..., since I'm out"
     r"|,\s*(?=(?:since|as|cause|cuz|coz)\b)"
     r"|\s+(?=(?:since|as|cause|cuz|coz)\s+(?:my|i|i'm|i'll|i've|we|we're|our|it's|there's)\b)",
@@ -2001,14 +2007,24 @@ _ABOUT_THEMSELVES = re.compile(r"(?:my|i|i'm|i'll|i've|i'd|we|we're|we've|our|me
 # A sentence ends at . ! ? ; followed by a space or the end: not inside "3.5 miles", not after a title.
 _SENTENCE_BREAK = re.compile(r"((?<!\bMr)(?<!\bMrs)(?<!\bMs)(?<!\bDr)(?<!\bSt)[.!?;]+)(?=\s|$)", re.I)
 _NAMES_AND_FILLERS = re.compile(r"\b(?:hey|hi|ok|okay|so|and|but|please|just|scaramouche|scara|wanderer)\b", re.I)
-_QUERY_END = re.compile(r"(?:\s+(?:for\s+me|please|real\s+quick|quickly|online|on\s+google))+$", re.I)
+# Who they say it to is not what they ask about: "Scara, what's the weather?", "Look up the weather, Scara"
+_ADDRESS_BEFORE = re.compile(r"^(?:(?:hey|hi|ok|okay|so|and|but|please|just|scaramouche|scara|wanderer)(?:[\s,]+|$))+", re.I)
+_QUERY_END = re.compile(
+    r"(?:,\s*(?:scaramouche|scara|wanderer)|\s+(?:for\s+me|please|real\s+quick|quickly|online|on\s+google))+$", re.I
+)
+
+
+def _query_part(text: str) -> str:
+    """Only what they ask about: not what they rule out, their reasons or their own remarks after it, nor his name."""
+    return _QUERY_END.sub("", _QUERY_STOP.split(text)[0].strip(" ,"))
 
 
 def _search_subject(text: str) -> str:
     """What "look it up" points at in this stretch of speech: the independent clause nearest to the request that is
-    not a remark about themselves ("" if every clause is one)."""
-    clauses = [clause.strip(" ,") for clause in _NEXT_CLAUSE.split(text) if clause.strip(" ,")]
-    clauses = [clause for clause in clauses if not _ABOUT_THEMSELVES.match(clause)]
+    not a remark about themselves, cut like a query said outright ("" if nothing is left: "Scara, my appointment is
+    at noon" has only his name and their own details)."""
+    clauses = (_query_part(_ADDRESS_BEFORE.sub("", clause.strip(" ,"))) for clause in _NEXT_CLAUSE.split(text))
+    clauses = [clause for clause in clauses if clause and not _ABOUT_THEMSELVES.match(clause)]
     return clauses[-1] if clauses else ""
 
 
@@ -2026,7 +2042,7 @@ def _voice_search_request(text: str) -> tuple[bool, str]:
             match = _VOICE_SEARCH_FOR.match(clause)
             if match:
                 requests.add(index)
-                query = _QUERY_END.sub("", _QUERY_STOP.split(match.group("query"))[0].strip(" ,"))
+                query = _query_part(match.group("query"))
                 if query.lower() not in {"it", "this", "that", "them", ""}:
                     return True, query
                 refer_back, first_request = True, index if first_request is None else first_request
@@ -2641,21 +2657,30 @@ class ResetView(discord.ui.View):
         try:
             if interaction.user.id!=self.uid:
                 await interaction.response.send_message("This isn't your button, fool.",ephemeral=True); return
+            # answered first: Discord drops an answer that takes over three seconds, and the deletion may wait five
+            # for a reply of theirs still being saved
+            await interaction.response.defer()
             result = await PRIVACY_DELETION.run(self.uid)
             if result.complete:
                 button.disabled=True; button.label="✓ Memory Wiped"
                 content=random.choice(["...Gone. Good.","Erased.","Wiped."])
+            elif result.pending_stage == WRITES_IN_PROGRESS:
+                button.label="↻ Retry Pending Wipe"
+                content=("Wiped, but a reply of mine to you was still being saved. The wipe runs again by itself "
+                         "as soon as that is done; until then I keep nothing new from you.")
             else:
                 button.label="↻ Retry Pending Wipe"
                 content=("The deletion is incomplete and remains queued. "
                          f"Pending stage: `{result.pending_stage}`. Press retry after the subsystem recovers.")
-            await interaction.response.edit_message(content=content,view=self)
+            await interaction.edit_original_response(content=content,view=self)
         except Exception as e:
             log_error("ResetView", e)
-            if not interaction.response.is_done():
-                await interaction.response.send_message(
-                    "The wipe did not finish cleanly. Check the owner log before trusting it.", ephemeral=True,
-                )
+            failed = "The wipe did not finish cleanly. Check the owner log before trusting it."
+            with contextlib.suppress(Exception):
+                if interaction.response.is_done():
+                    await interaction.followup.send(failed, ephemeral=True)
+                else:
+                    await interaction.response.send_message(failed, ephemeral=True)
 
 class AdultConfirmView(discord.ui.View):
     """One-time 18+ confirmation, bound to the person who asked for unrestricted mode."""
@@ -3851,6 +3876,7 @@ async def _dispatch_message(message):
         ),
         media=bool(message.attachments or getattr(reference_target, "attachments", None)))
     token = CURRENT.set(interaction)
+    handling = contextlib.AsyncExitStack()
     try:
         if interaction.safety.protective:
             pause_gags(interaction.guild_id)
@@ -3865,7 +3891,13 @@ async def _dispatch_message(message):
             return
         # taken before the check: a deletion that starts after it refuses what this message's reply would save
         interaction.privacy_epoch = PRIVACY_DELETION.write_epoch(message.author.id)
-        deletion_pending = await PRIVACY_DELETION.is_pending(message.author.id)
+        # Everything handling this message from here on counts as one write for their deletion: a deletion that
+        # starts meanwhile waits for it, or deletes again once it is done. Saves that never check for a deletion (an
+        # inside joke, a nickname, the message itself) used to outlive it.
+        admitted = await handling.enter_async_context(
+            PRIVACY_DELETION.writes(message.author.id, interaction.privacy_epoch)
+        )
+        deletion_pending = not admitted or await PRIVACY_DELETION.is_pending(message.author.id)
         if deletion_pending:
             command_name = command_ctx.command.name if command_ctx.command else ""
             if not (is_command and command_name in {"forget", "persistence"}):
@@ -3952,6 +3984,7 @@ async def _dispatch_message(message):
         interaction.consume("pipeline_error", suppressed=True)
         raise
     finally:
+        await handling.aclose()  # handled: a deletion waiting for this message goes on
         logger.debug("interaction route", extra=interaction.debug())
         CURRENT.reset(token)
 
@@ -4706,6 +4739,12 @@ async def _generate_normal_reply(message, interaction, prepared, extra_context):
 async def _apply_post_response_effects(message, interaction, prepared):
     """Optional state changes: failures are visible but never block delivery."""
     user = prepared.user
+
+    def still_theirs():
+        # asked right before each save, after the classifier has answered: an inside joke classified while their
+        # data was being deleted used to come back in both databases
+        return PRIVACY_DELETION.writes(prepared.user_id, getattr(interaction, "privacy_epoch", None))
+
     try:
         if (user.get("affection", 0) >= 50 and not user.get("affection_nick")
                 and random.random() < .05):
@@ -4715,32 +4754,40 @@ async def _apply_post_response_effects(message, interaction, prepared):
                 "Just the nickname.", 20,
             )
             if nickname and len(nickname) < 30:
-                await mem.set_affection_nick(prepared.user_id, nickname.strip('"\''))
+                async with still_theirs() as may_write:
+                    if may_write:
+                        await mem.set_affection_nick(prepared.user_id, nickname.strip('"\''))
         if user.get("mood", 0) <= -8 and not user.get("grudge_nick"):
             nickname = await qai(
                 f"You have a grudge against {message.author.display_name}. ONE degrading "
                 "nickname. 1-3 words.", 20,
             )
             if nickname and len(nickname) < 30:
-                await mem.set_grudge_nick(prepared.user_id, nickname.strip('"\''))
+                async with still_theirs() as may_write:
+                    if may_write:
+                        await mem.set_grudge_nick(prepared.user_id, nickname.strip('"\''))
         if len(prepared.content) > 20 and random.random() < .04:
             check = await qai(
                 f"Is this quotable as a running inside joke? '{prepared.content[:100]}' "
                 "YES or NO only.", 10,
             )
             if "YES" in check.upper():
-                await mem.add_inside_joke(prepared.user_id, prepared.content[:100])
-                await mem.add_shared_inside_joke(
-                    prepared.user_id, prepared.content[:100], BOT_NAME,
-                )
-                debug_event("memory", f"{BOT_NAME} shared_joke user={prepared.user_id}")
+                async with still_theirs() as may_write:
+                    if may_write:
+                        await mem.add_inside_joke(prepared.user_id, prepared.content[:100])
+                        await mem.add_shared_inside_joke(
+                            prepared.user_id, prepared.content[:100], BOT_NAME,
+                        )
+                        debug_event("memory", f"{BOT_NAME} shared_joke user={prepared.user_id}")
         if (user.get("conflict_open") and user.get("conflict_summary")
                 and random.random() < .1):
-            await mem.set_callback_memory(
-                prepared.user_id,
-                f"Unresolved tension still matters: {user['conflict_summary'][:180]}",
-            )
-            debug_event("memory", f"{BOT_NAME} conflict_followup user={prepared.user_id}")
+            async with still_theirs() as may_write:
+                if may_write:
+                    await mem.set_callback_memory(
+                        prepared.user_id,
+                        f"Unresolved tension still matters: {user['conflict_summary'][:180]}",
+                    )
+                    debug_event("memory", f"{BOT_NAME} conflict_followup user={prepared.user_id}")
     except asyncio.CancelledError:
         raise
     except (sqlite3.OperationalError, sqlite3.IntegrityError) as exc:
@@ -7361,7 +7408,7 @@ from trolling_features import TrollingEngine
 troll = TrollingEngine(CHAOS)
 troll.install()
 
-from privacy_deletion import PrivacyDeletionCoordinator
+from privacy_deletion import WRITES_IN_PROGRESS, PrivacyDeletionCoordinator
 
 
 async def _delete_face_stage(uid):

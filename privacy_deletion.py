@@ -15,6 +15,9 @@ import aiosqlite
 
 log = logging.getLogger(__name__)
 ACTIVE = {"PENDING", "IN_PROGRESS", "RETRYABLE"}
+# The pending stage of a deletion that could not wait for a write already under way: it stays queued and runs
+# again by itself once that write is done.
+WRITES_IN_PROGRESS = "writes_in_progress"
 
 
 @dataclass(frozen=True)
@@ -45,6 +48,11 @@ class PrivacyDeletionCoordinator:
         self._deleting = collections.Counter()
         self._writers = collections.Counter()
         self.settle_seconds = 5.0
+        # A write still under way when the deletion stopped waiting used to save after the deletion had reported
+        # COMPLETE. Such a deletion deletes what is there and stays queued; once the last of those writes is done it
+        # runs again (_redo: whose deletion must, _finishers: the task doing it).
+        self._redo = set()
+        self._finishers = {}
 
     def write_epoch(self, user_id: int) -> int:
         """Take this when a reply for the user starts; pass it to writes() when the reply saves anything."""
@@ -56,8 +64,9 @@ class PrivacyDeletionCoordinator:
     @contextlib.asynccontextmanager
     async def writes(self, user_id: int, epoch: int | None = None):
         """Wrap a reply's memory writes. Yields False, and nothing may be written, when a deletion of the user is
-        running or started after the reply did (epoch). A deletion waits for writes already under way to finish
-        before it deletes anything, so whatever is written here is deleted with the rest."""
+        running or started after the reply did (epoch). A deletion waits up to settle_seconds for writes already
+        under way; for one still running after that it deletes, stays queued and runs again once it is done, so
+        whatever is written here is deleted with the rest."""
         epoch = self._epochs[user_id] if epoch is None else epoch
         if self._deleting[user_id] or self._epochs[user_id] != epoch:
             yield False
@@ -69,6 +78,29 @@ class PrivacyDeletionCoordinator:
             self._writers[user_id] -= 1
             if self._writers[user_id] <= 0:
                 del self._writers[user_id]
+                if self._owed(user_id):
+                    self._finish_later(user_id)
+
+    def _owed(self, user_id: int) -> bool:
+        """A deletion that could not wait for a write runs again once no write of theirs is under way and no deletion
+        of theirs is running (one that is running runs it again itself, at its end, if it still must)."""
+        return user_id in self._redo and not self._writers[user_id] and not self._deleting[user_id]
+
+    def _finish_later(self, user_id: int) -> None:
+        if user_id not in self._finishers:  # also the task's reference, so it is not collected while it runs
+            self._finishers[user_id] = asyncio.get_running_loop().create_task(self._finish(user_id))
+
+    async def _finish(self, user_id: int) -> None:
+        """Run a deletion again now that the writes it could not wait for are done."""
+        try:
+            if self._owed(user_id):  # still: someone may have started a deletion or a write meanwhile
+                await self.run(user_id)  # alone, with nothing under way: it deletes all there is
+        except Exception as exc:
+            log.exception("privacy deletion rerun failed", extra={
+                "user_id": user_id, "error_category": type(exc).__name__,
+            })
+        finally:
+            self._finishers.pop(user_id, None)
 
     async def _settle_writes(self, user_id: int) -> None:
         deadline = time.monotonic() + self.settle_seconds
@@ -170,14 +202,31 @@ class PrivacyDeletionCoordinator:
         self._deleting[user_id] += 1
         try:
             await self._settle_writes(user_id)
-            return await self._run(user_id)
+            # A write admitted before this deletion and still running could save after it: delete now anyway, but
+            # leave the deletion queued until that write is done and every stage has run again.
+            unfinished = bool(self._writers[user_id])
+            if unfinished:
+                self._redo.add(user_id)
+            elif self._deleting[user_id] == 1:
+                # alone, with no write under way (none can start now): this run deletes all there is, so nothing is
+                # owed after it, also if a stage fails (that stays queued for a retry, as any deletion does). Kept
+                # while another deletion of theirs runs: that one may still be about to leave the deletion queued.
+                self._redo.discard(user_id)
+            return await self._run(user_id, final=not unfinished)
         finally:
             self._deleting[user_id] -= 1
             if self._deleting[user_id] <= 0:
                 del self._deleting[user_id]
+            if self._owed(user_id):
+                self._finish_later(user_id)  # the writes it could not wait for ended while it ran
 
-    async def _run(self, user_id: int) -> DeletionResult:
+    async def _run(self, user_id: int, *, final: bool = True) -> DeletionResult:
         request_id, completed = await self._load_or_create(user_id)
+        if not final:
+            completed = {}  # every stage runs now, for whatever is there already
+        # Not final: a write still under way may save into any stage's tables, so no stage is recorded as done
+        # until the deletion runs again after it.
+        recorded = completed if final else {}
         for stage_name, operation in self.stages.items():
             if completed.get(stage_name) == "COMPLETE":
                 continue
@@ -185,14 +234,14 @@ class PrivacyDeletionCoordinator:
                 await operation(user_id)
             except asyncio.CancelledError:
                 await self._checkpoint(
-                    request_id, completed, status="RETRYABLE",
+                    request_id, recorded, status="RETRYABLE",
                     error="cancelled", stage=stage_name,
                 )
                 raise
             except (aiosqlite.OperationalError, aiosqlite.IntegrityError) as exc:
                 category = "sqlite_" + type(exc).__name__.replace("Error", "").lower()
                 await self._checkpoint(
-                    request_id, completed, status="RETRYABLE",
+                    request_id, recorded, status="RETRYABLE",
                     error=category, stage=stage_name,
                 )
                 log.error("privacy deletion stage failed", extra={
@@ -206,7 +255,7 @@ class PrivacyDeletionCoordinator:
             except Exception as exc:
                 category = type(exc).__name__
                 await self._checkpoint(
-                    request_id, completed, status="RETRYABLE",
+                    request_id, recorded, status="RETRYABLE",
                     error=category, stage=stage_name,
                 )
                 log.exception("privacy deletion stage failed", extra={
@@ -218,7 +267,12 @@ class PrivacyDeletionCoordinator:
                     stage_name, category,
                 )
             completed[stage_name] = "COMPLETE"
-            await self._checkpoint(request_id, completed, status="IN_PROGRESS")
+            await self._checkpoint(request_id, recorded, status="IN_PROGRESS")
+        if not final:
+            await self._checkpoint(request_id, {}, status="RETRYABLE", error=WRITES_IN_PROGRESS,
+                                   stage=WRITES_IN_PROGRESS)
+            return DeletionResult(request_id, user_id, "RETRYABLE", tuple(completed), WRITES_IN_PROGRESS,
+                                  WRITES_IN_PROGRESS)
         await self._checkpoint(request_id, completed, status="COMPLETE")
         await self.prune()
         return DeletionResult(request_id, user_id, "COMPLETE", tuple(completed))

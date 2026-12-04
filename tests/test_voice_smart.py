@@ -626,6 +626,20 @@ def test_the_bot_hands_its_spare_groq_keys_to_speech_to_text():
     ("Look up the weather in Seattle, Washington", "the weather in Seattle, Washington"),
     ("Scara, look up to the ceiling", None),
     ("What's the score, look it up", "What's the score"),
+    # their own remarks, reasons and refusals stay out however they are joined on (ASTRA, 5358a95)
+    ("Look up the weather, and my appointment is at noon.", "the weather"),
+    ("What's the weather in Kyoto, because my appointment is at noon? Look it up.", "What's the weather in Kyoto"),
+    ("Look up the weather, please don't include my address.", "the weather"),
+    ("Look up the weather and please don't include my address", "the weather"),
+    ("Look up the weather please don't include my address", "the weather"),
+    ("Scara, my appointment is at noon. Look it up.", None),
+    ("Look up flights to Kyoto and Osaka", "flights to Kyoto and Osaka"),     # an "and" of the query stays
+    ("Look up the weather and my appointment is at noon", "the weather"),
+    ("Look up the score, and he's my brother", "the score"),                 # someone else's details too
+    ("Look up the weather so I know what to wear", "the weather"),
+    ("Look up the weather, Scara.", "the weather"),                           # his name is not part of it
+    ("Scara what's the weather in Kyoto? Look it up.", "what's the weather in Kyoto"),
+    ("What's the weather in Kyoto, Scara? Look it up.", "What's the weather in Kyoto"),
 ])
 def test_only_what_they_asked_for_goes_to_the_search(runtime, monkeypatch, message, query):
     _, search = _enriched(runtime, monkeypatch, message, {"length": "long", "transcript": ""})
@@ -664,6 +678,7 @@ def test_a_cooldown_is_not_over_until_it_is(tmp_path, monkeypatch):
     ("Look up movies since 2020", "movies since 2020"),                    # a "since" of the query stays
     ("Look up the cause of the war", "the cause of the war"),
     ("The weather in Seattle, Washington, look it up", "The weather in Seattle, Washington"),
+    ("What's the weather in Kyoto? Scara, look it up.", "What's the weather in Kyoto"),   # only his name before it
     # not clear what "it" is: nothing is searched
     ("What's the weather in Kyoto? My appointment is at noon. Look it up.", None),
     ("My appointment is at noon. Look it up.", None),
@@ -679,6 +694,7 @@ def test_look_it_up_searches_the_subject_said_right_before_it(runtime, monkeypat
 @pytest.mark.parametrize("message,unclear", [
     ("My appointment is at noon. Look it up.", True),
     ("Scaramouche, look it up", True),
+    ("Scara, my appointment is at noon. Look it up.", True),      # only his name is left to look up
     ("What's my address? Don’t search that. Look it up.", True),
     ("What's the population of Japan? Look it up.", False),       # clear: it searches
     ("what's the weather today?", False),                         # not asked to look anything up

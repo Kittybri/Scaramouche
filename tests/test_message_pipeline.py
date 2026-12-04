@@ -129,7 +129,10 @@ async def test_pending_privacy_deletion_blocks_new_memory(runtime, monkeypatch):
     message = fake_message(runtime, content="hello again")
     context = NS(command=None, prefix=None, invoked_with=None)
     memory = NS(upsert_user=AsyncMock())
-    deletion = NS(is_pending=AsyncMock(return_value=True), write_epoch=lambda uid: 0)
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    deletion = NS(is_pending=AsyncMock(return_value=True), write_epoch=lambda uid: 0,
+                  writes=PrivacyDeletionCoordinator(":memory:", {}).writes)
     monkeypatch.setattr(runtime.bot, "get_context", AsyncMock(return_value=context))
     monkeypatch.setattr(runtime, "mem", memory)
     monkeypatch.setattr(runtime, "PRIVACY_DELETION", deletion)
