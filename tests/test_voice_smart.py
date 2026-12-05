@@ -696,6 +696,7 @@ def test_look_it_up_searches_the_subject_said_right_before_it(runtime, monkeypat
     ("Scaramouche, look it up", True),
     ("Scara, my appointment is at noon. Look it up.", True),      # only his name is left to look up
     ("What's my address? Don’t search that. Look it up.", True),
+    ("What's the weather at my address? Don't include my address. Look it up.", True),  # ruled out, not called off
     ("What's the population of Japan? Look it up.", False),       # clear: it searches
     ("what's the weather today?", False),                         # not asked to look anything up
     ("I'll look it up myself", False),
@@ -713,3 +714,126 @@ def test_an_unclear_look_it_up_reaches_him_as_a_question_to_ask(runtime, monkeyp
     assert any("SEARCH_UNCLEAR" in item for item in context.fragments.factual)
     context, _ = _enriched(runtime, monkeypatch, "What's the weather in Kyoto?", {"length": "short", "transcript": ""})
     assert not any("SEARCH_UNCLEAR" in item for item in context.fragments.factual)   # nothing was asked to look up
+
+
+@pytest.mark.parametrize("message,query", [
+    # ASTRA's review of 4868b64: a remark about someone else was taken for what "it" is
+    ("What's the weather in Kyoto, she's at the hospital. Look it up.", "What's the weather in Kyoto"),
+    ("What's the weather in Kyoto, she has a doctor's appointment there? Look it up.", "What's the weather in Kyoto"),
+    ("What's the weather in Kyoto, her flight lands at six. Look it up.", "What's the weather in Kyoto"),
+    ("What's the weather in Kyoto, Pearl is at the hospital. Look it up.", "What's the weather in Kyoto"),
+    ("What's the weather in Kyoto, Pearl's at the hospital. Look it up.", "What's the weather in Kyoto"),
+    ("What's the weather in Kyoto and she's at the hospital? Look it up.", "What's the weather in Kyoto"),
+    ("What's the weather in Kyoto, there's a festival. Look it up.", "What's the weather in Kyoto"),  # the question
+    ("She's at the hospital, what's the weather in Kyoto? Look it up.", "what's the weather in Kyoto"),
+    ("She's at the hospital, so is it raining in Kyoto? Look it up.", "is it raining in Kyoto"),
+    ("The trains were late, so is it raining in Kyoto? Look it up.", "is it raining in Kyoto"),
+    ("What's the weather in Kyoto, Pearl lives there. Look it up.", "What's the weather in Kyoto"),
+    ("Kyoto weather, btw Pearl lives there. Look it up.", "Kyoto weather"),            # an aside
+    ("Kyoto weather, by the way Pearl lives there. Look it up.", "Kyoto weather"),
+    ("Kyoto weather, also she's at the hospital. Look it up.", "Kyoto weather"),
+    ("What is the weather in Kyoto, she's at the hospital. Look it up.", "What is the weather in Kyoto"),
+    ("What's the weather in Kyoto, is it raining there? Look it up.", "What's the weather in Kyoto"),  # asked outright
+    ("Kyoto weather, I fly there tomorrow. Look it up.", "Kyoto weather"),            # nor one about themselves
+    ("What's the score, what's the weather in Kyoto? Look it up.", "what's the weather in Kyoto"),  # the nearest
+    # only a remark is left to point at: he asks what to look up
+    ("What's the weather in Kyoto? She's at the hospital. Look it up.", None),
+    ("Pearl is at the hospital. Look it up.", None),
+    ("His flight lands at six. Look it up.", None),
+    ("Kyoto weather. Btw, Pearl lives there. Look it up.", None),
+    ("Kyoto weather. Also, she is at the hospital. Look it up.", None),
+    ("She'll be in Kyoto tomorrow. Look it up.", None),
+    ("Her doctor's appointment is in Kyoto. Look it up.", None),
+    ("Him and his wife moved to Kyoto. Look it up.", None),
+    ("It's Pearl's birthday tomorrow. Look it up.", None),
+    ("Pearl's mom works in Kyoto. Look it up.", None),
+    # the same remarks after a direct request
+    ("Look up the weather in Kyoto, Pearl is at the hospital", "the weather in Kyoto"),
+    ("Look up the weather in Kyoto, Pearl's at the hospital", "the weather in Kyoto"),
+    ("Look up the weather, her flight lands at six", "the weather"),
+    ("Look up the weather and she's at the hospital", "the weather"),
+    ("Look up the weather so she knows what to wear", "the weather"),
+    ("Look up the weather, by the way Pearl lives in Kyoto", "the weather"),
+    ("Look up flights to Osaka, Pearl flies there tomorrow", "flights to Osaka"),
+    ("Look up the weather in Kyoto, her doctor's appointment is at noon", "the weather in Kyoto"),
+    ("Look up the weather in Kyoto, and her flight lands at six", "the weather in Kyoto"),
+    ("Look up the weather in Kyoto, Pearl's mom lives there", "the weather in Kyoto"),
+    ("Look up pharmacies in Kyoto, Pearl's sick", "pharmacies in Kyoto"),
+    # what still searches as before
+    ("Kyoto weather tomorrow. Look it up.", "Kyoto weather tomorrow"),
+    ("Where is the museum? Look it up.", "Where is the museum"),
+    ("Flights that are cheap to Osaka. Look it up.", "Flights that are cheap to Osaka"),
+    ("Kyoto's weather tomorrow. Look it up.", "Kyoto's weather tomorrow"),
+    ("Look up the weather in Seattle, Washington", "the weather in Seattle, Washington"),
+    ("Look up flights to Kyoto and Osaka", "flights to Kyoto and Osaka"),
+])
+def test_look_it_up_never_searches_a_remark_about_someone_else(runtime, monkeypatch, message, query):
+    _, search = _enriched(runtime, monkeypatch, message, {"length": "long", "transcript": ""})
+    if query is None:
+        search.assert_not_awaited()
+    else:
+        search.assert_awaited_once_with(query)
+
+
+@pytest.mark.parametrize("message,unclear", [
+    ("What's the weather in Kyoto? She's at the hospital. Look it up.", True),
+    ("Pearl is at the hospital. Look it up.", True),
+])
+def test_he_asks_what_to_look_up_when_only_a_remark_comes_before_it(runtime, message, unclear):
+    assert runtime._search_unclear(_request(runtime, message, {"length": "short", "transcript": ""})) is unclear
+
+
+@pytest.mark.parametrize("message,query", [
+    # ASTRA's review of 4868b64: a search they called off was made anyway
+    ("Look up the weather in Kyoto. Actually, don't search.", None),
+    ("Look up the weather in Kyoto. Never mind.", None),
+    ("Look up the weather in Kyoto, never mind", None),
+    ("Look up the weather in Kyoto, actually don't", None),
+    ("Look up the weather in Kyoto actually never mind", None),           # said without a pause
+    ("Look up the weather in Kyoto. Forget it.", None),
+    ("Search for flights to Osaka. Scratch that.", None),
+    ("What's the weather in Kyoto? Look it up. No, don't.", None),
+    ("What's the weather in Kyoto? Look it up. Actually, don't look it up.", None),
+    ("Look up the weather in Kyoto. Actually, don't look it up.", None),
+    ("Look up the weather in Kyoto. Never mind then.", None),
+    ("Search for flights to Osaka. Don't search anymore.", None),
+    ("Look up the weather in Kyoto, nvm", None),
+    ("Look up the weather in Kyoto. Cancel that.", None),
+    ("Look up the weather in Kyoto. No need.", None),
+    ("Look up the weather in Kyoto. Don't bother.", None),
+    ("Search for flights to Osaka. No, don't do that.", None),
+    ("Look up the weather in Kyoto. Actually, don't check online.", None),
+    ("Look up the weather in Kyoto. Don't google it.", None),
+    ("Look up the weather in Kyoto. Okay don't bother.", None),
+    ("Look up the weather in Kyoto. Scara don't bother.", None),
+    ("Look up the weather in Kyoto. Never mind for now.", None),
+    ("Look up the weather in Kyoto. Never mind Scara.", None),
+    ("look up the weather in kyoto never mind", None),                     # said without a pause
+    ("look up the weather in kyoto scratch that", None),
+    # what they ask for after calling one off stands
+    ("Look up the weather in Kyoto. Never mind. Look up flights to Osaka.", "flights to Osaka"),
+    ("Look up the weather in Kyoto. Never mind. Look up flights to Osaka. Actually, never mind.", None),  # the last
+    ("Never mind, look up flights to Osaka.", "flights to Osaka"),
+    # ruling something out is not calling the search off
+    ("Look up the weather in Kyoto. Don't search my address.", "the weather in Kyoto"),
+    ("Look up the weather in Kyoto, but never mind the rain", "the weather in Kyoto"),
+    ("Look up what actually happened in Kyoto", "what actually happened in Kyoto"),
+    ("How do I cancel it? Look it up.", "How do I cancel it"),
+    ("Look up how to cancel it", "how to cancel it"),
+    ("Look up the album Nevermind by Nirvana", "the album Nevermind by Nirvana"),
+    ("Don't search for my address. Look up the weather.", "the weather"),
+])
+def test_a_search_they_call_off_is_not_made(runtime, monkeypatch, message, query):
+    _, search = _enriched(runtime, monkeypatch, message, {"length": "long", "transcript": ""})
+    if query is None:
+        search.assert_not_awaited()
+    else:
+        search.assert_awaited_once_with(query)
+
+
+def test_a_search_they_called_off_is_not_asked_about_either(runtime):
+    call = {"length": "short", "transcript": ""}
+    for message in ("Look up the weather in Kyoto. Actually, don't search.", "What's the weather? Look it up. Never mind.",
+                    "What's the weather in Kyoto? Look it up. Actually, don't look it up."):
+        assert not runtime._search_unclear(_request(runtime, message, call)), message
+        assert not runtime._wants_search(_request(runtime, message, call)), message

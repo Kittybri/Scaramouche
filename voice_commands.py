@@ -63,11 +63,16 @@ _JOIN_ASK = (
 _JOIN_MORE = r"(?:\s+(?:with\s+(?:me|us)|please|pls|now|again|real\s+quick|for\s+a\s+(?:bit|while|sec)))*"
 _JOIN_REQUEST = _JOIN_ASK + r"(?:voice|vc)(?:\s+(?:voice|vc))*(?:\s+(?:channel|chat|cahat|call))?" + _JOIN_MORE
 _JOIN_CALL_REQUEST = _JOIN_ASK + r"(?:channel|call)" + _JOIN_MORE  # from a voice channel: theirs
-# What they say after the invitation may say why or what for ("and tell me what happened", "so we can talk"), but
-# not take it back ("and no, I changed my mind").
+# What they say after the invitation may say why or what for ("and tell me what happened", "so we can talk",
+# "because I have no one to talk to", "and don't forget to say hello"), but not take it back ("and no, I changed my
+# mind", "and never mind", "and actually don't join"). Any negative word used to count as taking it back.
 _TAKEN_BACK = re.compile(
-    r"\b(?:no|nope|nah|don't|dont|do\s+not|never\s*mind|nvm|changed\s+my\s+mind|forget\s+(?:it|that)|jk"
-    r"|just\s+kidding|kidding|scratch\s+that|cancel)\b"
+    r"\b(?:never\s*mind|nvm|changed\s+my\s+mind|scratch\s+that|cancel\s+(?:it|that)|jk|just\s+kidding|i'm\s+kidding"
+    r"|(?<!don't\s)(?<!dont\s)(?<!not\s)forget\s+(?:it|that|about\s+it)"
+    r"|(?:don't|dont|do\s+not)\s+(?:join|come|bother|do\s+(?:it|that))"
+    r"|(?:actually|wait)\s+(?:no|nope|nah|don't|dont))\b"
+    # or a bare no as all that follows: "and no", "so nah", "and don't, actually"
+    r"|^(?:and|so)\s+(?:no|nope|nah|don't|dont)\b(?:\s+(?:actually|wait|thanks))?[?!.\s]*$"
 )
 
 

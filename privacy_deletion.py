@@ -148,6 +148,25 @@ class PrivacyDeletionCoordinator:
         finally:
             await db.close()
 
+    async def unfinished(self, request_id: str) -> bool:
+        """Whether this deletion request is still unfinished (a retry button retries only its own request)."""
+        db = await self._connect()
+        try:
+            exists = await (await db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='privacy_deletion_jobs'"
+            )).fetchone()
+            if not exists:
+                return False
+            row = await (await db.execute(
+                "SELECT 1 FROM privacy_deletion_jobs WHERE request_id=? "
+                "AND status IN ('PENDING','IN_PROGRESS','RETRYABLE') LIMIT 1",
+                (request_id,),
+            )).fetchone()
+            return bool(row)
+        finally:
+            await db.close()
+
     async def _load_or_create(self, user_id: int) -> tuple[str, dict]:
         db = await self._connect()
         try:

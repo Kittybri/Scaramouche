@@ -1389,9 +1389,10 @@ def test_a_warning_owed_during_a_long_reply_is_still_said_after_it(monkeypatch):
 
 # ── ASTRA's review of 5358a95 ────────────────────────────────────────────────
 async def _until_finished(deletion, uid):
-    """The deletion runs again by itself once the writes it could not wait for are done: wait for that, briefly."""
-    for _ in range(250):
-        if not await deletion.is_pending(uid):
+    """The deletion runs again by itself once the writes it could not wait for are done: wait for that, briefly. Its
+    ledger says COMPLETE a moment before that run has returned (until then a write of theirs is still refused)."""
+    for _ in range(500):
+        if not await deletion.is_pending(uid) and not deletion.deleting(uid):
             return
         await asyncio.sleep(0.02)
 
@@ -1674,7 +1675,7 @@ def test_the_wipe_button_answers_at_once_and_says_when_the_rest_follows_by_itsel
     already under way: the button now acknowledges first."""
     async def check():
         order = []
-        result = NS(complete=finished, pending_stage="" if finished else "writes_in_progress")
+        result = NS(complete=finished, pending_stage="" if finished else "writes_in_progress", request_id="r1")
 
         async def run(uid):
             order.append("run")
@@ -2074,3 +2075,376 @@ def test_while_he_says_one_line_someone_loosely_quoting_an_older_one_is_talking(
         assert s.echo_of_own_words("try again", 107.0, 109.0)
 
     asyncio.run(check())
+
+
+# ── ASTRA's review of 4868b64 ────────────────────────────────────────────────
+@pytest.mark.parametrize("lookup", ["synthesize", "mood_of"])
+def test_voicing_a_reply_held_up_reading_their_profile_brings_nothing_back(monkeypatch, tmp_path, lookup):
+    """Voicing a line, and choosing how long a reply may be, read their profile with get_user(), which inserts a
+    preferences row: paused there while their deletion finished, it made that row again, and the reply made from
+    their words still went to the voice provider."""
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        service, ctx, _ = _started_voice(monkeypatch)
+        memory = _memory(tmp_path)
+        await memory.init()
+        await memory.upsert_user(1, "test", "Test")
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {
+            "memory_local": memory.reset_user_local, "memory_shared": memory.reset_user_shared,
+        })
+        service.privacy = deletion
+        reading, go_on = asyncio.Event(), asyncio.Event()
+        real_preferences = memory.get_user_preferences
+
+        async def held_preferences(*args, **kwargs):
+            reading.set()
+            await go_on.wait()
+            return await real_preferences(*args, **kwargs)
+
+        try:
+            await service.command(ctx, "start")
+            session = service.sessions[5]
+            service.mem = memory
+            memory.get_user_preferences = held_preferences
+            if lookup == "synthesize":
+                task = asyncio.create_task(session.synthesize(1, "So your secret plan is to win. Bold."))
+            else:
+                task = asyncio.create_task(session.mood_of(1))
+            await reading.wait()
+            assert (await deletion.run(1)).complete
+            paths = (memory.db_path, memory.shared_db_path)
+            assert _rows_about(paths, 1) == {}
+            go_on.set()
+            await task
+            assert _rows_about(paths, 1) == {}                 # their preferences were not made again
+            service.tts.assert_not_awaited()                    # and nothing was voiced for them after it
+        finally:
+            await service.close()
+            await service.bot.close()
+
+    asyncio.run(check())
+
+
+def test_the_call_follows_the_deletion_epoch_of_the_bot_it_runs_in(monkeypatch, tmp_path):
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        service, ctx, _ = _started_voice(monkeypatch)
+        deletion = PrivacyDeletionCoordinator(str(tmp_path / "ledger.db"), {})
+        service.privacy = deletion
+        try:
+            await service.command(ctx, "start")
+            session = service.sessions[5]
+            assert session.privacy_epoch(1) == deletion.write_epoch(1)
+            deletion._epochs[1] += 1                             # a deletion of theirs started
+            assert session.privacy_epoch(1) == deletion.write_epoch(1) == 1
+        finally:
+            await service.close()
+            await service.bot.close()
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("when", ["while the reply is made", "while the voice provider is busy",
+                                  "while the reply generator is busy",
+                                  "while the reply generator is busy, after he reacted to being cut off",
+                                  "while the voice provider is busy, before he reacts to being cut off"])
+def test_a_reply_to_their_words_from_before_their_deletion_is_not_voiced_after_it(tmp_path, when):
+    """The deletion drops what is being made for them only once it reaches its voice step, and a reply or a line
+    waiting for its provider read the deletion epoch only when its turn came: what was made from their words went to
+    the voice provider after their deletion had finished. It is dropped quietly, not reported as a voice failure."""
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        memory = _memory(tmp_path)
+        await memory.init()
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {"memory_local": memory.reset_user_local})
+        voiced, asked = [], []
+
+        async def respond(uid, text, context):
+            asked.append(text)
+            if when == "while the reply is made":
+                assert (await deletion.run(uid)).complete
+            return "So your secret plan is to win. Bold. Tell me the rest."
+
+        async def synthesize(uid, text):
+            voiced.append(text)
+            return b"audio"
+
+        s = make_session(respond=respond, synthesize=synthesize, privacy_epoch=deletion.write_epoch)
+        s.active = True
+        if "cut off" in when:                                     # they cut him off: he reacts while the reply is made
+            s.interruption = {"user_id": 1, "progress": 0.5, "was_speaking": True,
+                              "playback_stopped_at": time.monotonic()}
+        busy = s.provider_slots["llm" if "reply generator" in when else "tts"]
+        if when != "while the reply is made":
+            await busy.acquire()                                  # an earlier job still has the provider
+        # (no "secret" when he reacts: a line that may ask for real help gets no reaction first)
+        said = "my plan is to win" if "cut off" in when else "my secret plan is to win"
+        answer = asyncio.create_task(s.answer(1, said, s.generation, s.epochs[1]))
+        await asyncio.sleep(0.05)
+        if when != "while the reply is made":
+            assert (await deletion.run(1)).complete               # their deletion runs while this one waits
+            busy.release()
+        await answer
+        if "after he reacted" in when:                            # his reaction, voiced before their deletion, only
+            assert len(voiced) == 1 and voiced[0] in session_module._INTERRUPTION_LINES
+        else:
+            assert voiced == []
+        if "cut off" in when:
+            assert s.metrics["interrupt_ack_attempted"] == 1
+        # dropped as out of date: not taken for an empty reply or for a reaction that could not be voiced
+        assert s.metrics["dropped_stale_jobs"] == 1
+        assert not s.metrics["empty_response"] and not s.metrics["interrupt_ack_unavailable"]
+        if "reply generator" in when:
+            assert asked == []                                    # their words did not go on to the generator either
+        s.notify.assert_not_awaited()
+        assert not s.metrics["response_or_playback_unavailable"]
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("text, wipe", [("!forget pizza", False), ("!forget\npizza", False), ("!forget   pizza night", False),
+                                        ("!forget all", True), ("!forget", True), ("!forget  Everything ", True)])
+def test_forgetting_one_topic_during_their_deletion_makes_nothing_again(runtime, monkeypatch, tmp_path, text, wipe):
+    """!forget <topic> sets up their profile first (_setup): sent while their deletion ran, past its final memory
+    resets, it made their users, user_preferences and shared_users rows again, and the deletion then reported
+    COMPLETE with them left behind. During a deletion only the whole wipe is offered (its button retries it)."""
+    from privacy_deletion import PrivacyDeletionCoordinator
+    from test_audit_fixes import _guild_message
+
+    async def check():
+        memory = _memory(tmp_path)
+        await memory.init()
+        await memory.upsert_user(7, "user", "User")
+        holding, go_on = asyncio.Event(), asyncio.Event()
+
+        async def later_stage(uid):
+            holding.set()
+            await go_on.wait()
+
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {
+            "memory_local": memory.reset_user_local, "memory_shared": memory.reset_user_shared, "later": later_stage,
+        })
+        routed = AsyncMock()
+        _dispatching(runtime, monkeypatch, memory, deletion, routed)
+        for store in ("TAROT_STORE", "CHAOS", "PC", "WORLD", "self_store"):
+            monkeypatch.setattr(runtime, store, NS(forget=AsyncMock(return_value=0), require_forget=AsyncMock(),
+                                                   forget_user_matches=AsyncMock(return_value={})))
+        monkeypatch.setattr(runtime, "VOICE_CONVERSATION", NS(features=NS(forget_user=AsyncMock()),
+                                                              forget_call_lines=AsyncMock()))
+        message = _guild_message(runtime, 8104, text)
+        ctx = NS(command=runtime.bot.get_command("forget"), prefix="!", invoked_with="forget", valid=True,
+                 author=message.author, channel=message.channel, guild=message.guild, message=message,
+                 send=AsyncMock(), reply=AsyncMock())
+        monkeypatch.setattr(runtime.bot, "get_context", AsyncMock(return_value=ctx))
+        topic = (text.split(None, 1)[1:] or [None])[0]
+
+        async def invoke(c):                                   # discord.py would hand the forget command its topic
+            await c.command.callback(c, topic=topic)
+
+        monkeypatch.setattr(runtime.bot, "invoke", AsyncMock(side_effect=invoke))
+        wiping = asyncio.create_task(deletion.run(7))
+        await holding.wait()                                   # past the final memory resets
+        runtime._processed_msgs.discard(8104)
+        await runtime._dispatch_message(message)
+        go_on.set()
+        assert (await wiping).complete
+        assert _rows_about((memory.db_path, memory.shared_db_path), 7) == {}
+        if wipe:
+            assert isinstance(ctx.send.call_args.kwargs["view"], runtime.ResetView)   # the whole wipe is offered
+        else:
+            assert "deletion is still pending" in message.reply.call_args.args[0]
+            runtime.bot.invoke.assert_not_awaited()
+
+    asyncio.run(check())
+
+
+def _press(view):
+    """Press the wipe button as its owner (person 7): the interaction it was answered through."""
+    interaction = NS(user=NS(id=7), response=NS(defer=AsyncMock(), is_done=lambda: True, send_message=AsyncMock()),
+                     edit_original_response=AsyncMock(), followup=NS(send=AsyncMock()))
+    return interaction, view.confirm.callback(interaction)
+
+
+def test_an_old_retry_button_deletes_nothing_said_after_its_wipe_finished(runtime, monkeypatch, tmp_path):
+    """A wipe that had to wait for a save shows Retry Pending Wipe and finishes by itself. Pressed afterwards, the
+    still-visible button started a new deletion: what they had said since disappeared."""
+    import sqlite3
+
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        memory = _memory(tmp_path)
+        await memory.init()
+        await memory.add_message(7, 44, "user", "my secret plan is to win")
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {
+            "memory_local": memory.reset_user_local, "memory_shared": memory.reset_user_shared,
+        })
+        deletion.settle_seconds = 0.1
+        monkeypatch.setattr(runtime, "PRIVACY_DELETION", deletion)
+        saver, started, release = _held_write(deletion, 7)
+        await started.wait()
+        view = runtime.ResetView(7)
+        first, pressing = _press(view)
+        await pressing
+        assert "again by itself" in first.edit_original_response.call_args.kwargs["content"]
+        assert view.confirm.label == "↻ Retry Pending Wipe" and not view.confirm.disabled
+        release.set()
+        await saver
+        await _until_finished(deletion, 7)                     # it ran again by itself and finished
+        assert not await deletion.is_pending(7)
+        async with deletion.writes(7, deletion.write_epoch(7)) as may_write:
+            assert may_write
+            await memory.add_message(7, 44, "user", "hello again")      # said after the wipe
+        again, pressing = _press(view)
+        await pressing
+        assert _rows_about((memory.db_path,), 7)                # still there
+        with sqlite3.connect(memory.db_path) as db:
+            jobs = db.execute("SELECT status FROM privacy_deletion_jobs WHERE user_id=7").fetchall()
+        assert jobs == [("COMPLETE",)]                          # no second deletion
+        assert view.confirm.disabled
+        assert "already" in again.edit_original_response.call_args.kwargs["content"].lower()
+
+    asyncio.run(check())
+
+
+def test_a_retry_button_still_retries_its_own_unfinished_wipe(runtime, monkeypatch, tmp_path):
+    """While the deletion it started is still unfinished (a stage failed), the button retries that same request."""
+    import sqlite3
+
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        memory = _memory(tmp_path)
+        await memory.init()
+        await memory.add_message(7, 44, "user", "my secret plan is to win")
+        failing = [True]
+
+        async def flaky(uid):
+            if failing[0]:
+                raise RuntimeError("the store is down")
+
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {"flaky": flaky, "memory_local": memory.reset_user_local})
+        monkeypatch.setattr(runtime, "PRIVACY_DELETION", deletion)
+        view = runtime.ResetView(7)
+        first, pressing = _press(view)
+        await pressing
+        assert "remains queued" in first.edit_original_response.call_args.kwargs["content"]
+        failing[0] = False
+        again, pressing = _press(view)
+        await pressing
+        assert view.confirm.disabled and not _rows_about((memory.db_path,), 7)
+        with sqlite3.connect(memory.db_path) as db:
+            jobs = db.execute("SELECT status FROM privacy_deletion_jobs WHERE user_id=7").fetchall()
+        assert jobs == [("COMPLETE",)]                          # the same request, finished
+
+    asyncio.run(check())
+
+
+def test_the_end_of_their_speech_not_the_silence_after_it_decides_what_is_echo():
+    """The segmenter closes an utterance once 600 ms pass without audio, and that moment was taken for when their
+    speech ended: words they finished before he began a line counted as its echo (ASTRA, 4868b64: the caller from
+    10.00 to 10.38, his line from 10.65, the silence timeout at 10.99)."""
+    from test_voice_smart import VAD
+    from voice_conversation.speech import Limits, Segmenter
+
+    def spoken(segmenter, start, voiced_until, closed):
+        frames = round((voiced_until - start) / 0.02) + 1
+        for index in range(frames):
+            assert segmenter.feed(2, b"\x01" * 3840, start + index * 0.02)[0] is None
+        utterance, = segmenter.expire(closed)
+        return utterance
+
+    async def check():
+        s, playing, finish = _a_line_playing("Whatever you say then, fool.")
+        s.stt = NS(transcribe=AsyncMock(side_effect=["Whatever you say then, fool.", "Whatever you say then, you fool.",
+                                                     "Whatever you say then, fool."]))
+        reply = asyncio.create_task(s.answer(1, "hello", s.generation, s.epochs[1]))
+        await asyncio.wait_for(playing.wait(), 5)
+        began = s.said_at["whatever you say then fool"][0]
+        segmenter = Segmenter(Limits(), VAD)
+        before = spoken(segmenter, began - 0.65, began - 0.27, began + 0.34)
+        worker = asyncio.create_task(s.transcribe_loop())
+
+        async def heard(count):
+            for _ in range(250):
+                if s.metrics["stt_success"] >= count:
+                    return
+                await asyncio.sleep(0.02)
+
+        try:
+            s.enqueue(before)                                     # exactly his words
+            s.enqueue(spoken(segmenter, began - 0.65, began - 0.27, began + 0.34))   # ... and loosely
+            await heard(2)
+            assert s.metrics["stt_success"] == 2
+            assert s.metrics["echo_dropped"] == 0
+            s.enqueue(spoken(segmenter, began + 0.1, began + 0.5, began + 1.15))    # heard as he spoke: echo
+            await heard(3)
+            assert s.metrics["echo_dropped"] == 1
+        finally:
+            finish.set()
+            worker.cancel()
+            await asyncio.gather(worker, reply, return_exceptions=True)
+        assert before.ended == began + 0.34                   # segmenting still goes by the silence timeout
+        assert before.last_voiced == pytest.approx(began - 0.27)
+
+    asyncio.run(check())
+
+
+def test_the_loose_match_compares_only_with_lines_playing_while_they_spoke():
+    """ASTRA (4868b64): "whatever you say then fool" played from 100 to 102 and "try again" from 103. The caller
+    saying "whatever you say then you fool" from 103.1 to 104 was dropped as echo: the loose match still compared
+    with lines that had stopped in the three seconds before they began."""
+    async def check():
+        s = make_session()
+        s.remember_said("whatever you say then fool", 100.0, 102.0)
+        s.remember_said("try again", 103.0, None)                     # playing now
+        assert not s.echo_of_own_words("whatever you say then you fool", 103.1, 104.0)
+        assert s.echo_of_own_words("whatever you say then fool", 103.1, 104.0)     # exactly: the 3 s tail stays
+        s = make_session()
+        s.remember_said("try again", 103.0, 104.0)
+        s.remember_said("that is enough for today", 104.2, None)
+        # echo running across two lines that both played while they spoke still counts
+        assert s.echo_of_own_words("try again and that is enough for today", 103.5, 105.0)
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("text,join", [
+    # ASTRA's review of 4868b64: a negative word in their reason is not taking the invitation back
+    ("Scara, join VC because I have no one to talk to.", True),
+    ("Scara, join VC and don't forget to say hello.", True),
+    ("Scara, join vc so no one is lonely", True),
+    ("Scara, join vc because I don't want to be alone", True),
+    ("Scara, join vc and never leave", True),
+    ("Scara, join vc and don't forget it this time", True),
+    ("Scara, join vc and dont forget it this time", True),
+    ("Scara, join vc and do not forget it this time", True),
+    # taking it back still keeps him out
+    ("Scara, join vc and no, I changed my mind", False),
+    ("Scara, join vc and never mind, forget it", False),
+    ("Scara, join vc and actually no", False),
+    ("Scara, join vc and no", False),
+    ("Scara, join vc so nah", False),
+    ("Scara, join vc and don't, actually", False),
+    ("Scara, join vc and forget it", False),
+    ("Scara, join vc and just kidding", False),
+    ("Scara, join vc and actually don't join", False),
+    ("Scara, join vc and don't bother", False),
+    ("Scara, join vc and scratch that", False),
+    ("Scara, join vc and cancel that", False),
+    ("Scara, join vc and never mind", False),
+    ("Scara, join vc and nvm", False),
+    ("Scara, join vc and jk", False),
+    ("Scara, join vc because I'm bored, I'm kidding", False),
+    ("Scara, join vc and forget about it", False),
+    ("Scara, join vc and no, don't join", False),
+    ("Scara, join vc and no, don't come", False),
+    ("Scara, join vc and no, don't do that", False),
+    ("Scara, join vc and wait, no", False),
+    ("Scara, join vc and no thanks", False),
+])
+def test_only_taking_the_invitation_back_keeps_him_out(text, join):
+    assert bool(join_intent(text, "scaramouche")) is join

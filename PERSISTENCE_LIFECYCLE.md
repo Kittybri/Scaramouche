@@ -37,6 +37,8 @@ Each stage is idempotent and checkpointed only after success. A failure produces
 
 A deletion still waiting after 5 seconds for a save of the user's that was already under way deletes what is there at once, but records no stage as done, since that save may still land, and stays `RETRYABLE` with `writes_in_progress`. It runs again by itself, every stage, as soon as the last such save has ended; after a restart before then, the reset confirmation runs it again.
 
+While a deletion is pending, the user's messages are refused except the whole wipe (`!forget`, or `!forget all`, `everything` or `me`), which runs it again, and the owner's `!persistence`. Forgetting a single topic is refused too, since it sets up their profile first. A wipe button runs again only its own deletion, and only while that one is unfinished: pressed after it has finished (also by itself), it deletes nothing more and says so, so what they said after the wipe stays. Voicing a line in a live call reads their profile without making their preferences row.
+
 `Memory.reset_user_local` and `Memory.reset_user_shared` are separately checkpointed. The original `reset_user` remains as a compatible wrapper. Shared bot-pair state in `bot_relationships` is global and is deliberately not user deletion data. Duo sessions initiated by the deleted user are removed; unrelated duo sessions remain.
 
 DM scene history deliberately uses the Discord user ID as its stable `scene_state.channel_id` key. Reset therefore removes the row whose channel key equals the user ID. Guild-channel scenes and other users' DM scenes are retained.

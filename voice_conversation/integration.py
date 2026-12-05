@@ -590,13 +590,21 @@ class VoiceConversation:
                     )
 
                 async def synthesize(uid, text):
-                    user = await self.mem.get_user(uid) or {}
+                    privacy = self.privacy
+                    # The session calls this only while the answer it voices is current, their deletion epoch
+                    # included (checked once the voice provider was free), so this is the epoch the answer began at.
+                    epoch = privacy.write_epoch(uid) if privacy else None
+                    # read only: voicing a line never makes their profile (paused here while their deletion
+                    # finished, it made their preferences row again)
+                    user = await self.mem.get_user(uid, read_only=True) or {}
+                    if privacy and privacy.write_epoch(uid) != epoch:
+                        return None  # their deletion started meanwhile: nothing more is voiced for them
                     return await self.tts(
                         text, user.get("mood", 0), user, voice_key=uid
                     )
 
                 async def mood_of(uid):
-                    user = await self.mem.get_user(uid) or {}
+                    user = await self.mem.get_user(uid, read_only=True) or {}
                     return user.get("mood", 0)
 
                 async def save_spoken(uid, text):
@@ -641,6 +649,7 @@ class VoiceConversation:
                     on_spoken_leave=lambda uid: self.spoken_leave(ctx.guild.id, session, uid),
                     on_failed=lambda category: self.failed_leave(ctx.guild.id, session, category),
                     mood_of=mood_of,
+                    privacy_epoch=lambda uid: self.privacy.write_epoch(uid) if self.privacy else 0,
                     name_of=lambda uid: getattr(ctx.guild.get_member(uid), "display_name", ""),
                     limits=Limits.from_env(),
                 )

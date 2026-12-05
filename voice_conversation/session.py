@@ -382,6 +382,7 @@ class Session:
         on_failed=None,
         mood_of=None,
         name_of=None,
+        privacy_epoch=None,
     ):
         self.channel_id, self.initiator, self.name = channel_id, initiator, name.lower()
         self.backend, self.stt, self.playback = backend, stt, playback
@@ -397,6 +398,9 @@ class Session:
         self.reaction_audio = {}  # interruption reaction line -> audio made ahead of time
         self.last_spoken = ""  # the last line he voiced, as written
         self.name_of = name_of  # uid -> display name, for the call transcript
+        # uid -> their data deletion epoch, which moves on as a deletion of their data starts: an answer is current
+        # only while it stays what it was when the answer began
+        self.privacy_epoch = privacy_epoch
         # What was said aloud in the call lately, by everyone in it and by him: (time, uid or None for him, text).
         # His replies only saw his one-on-one history with the speaker, so in a group call he lost track.
         self.call_log = deque(maxlen=14)
@@ -666,9 +670,11 @@ class Session:
         if normalized in self.recent_outputs and heard_with(normalized, ECHO_TAIL_S):
             return True
         heard = normalized.split()
-        if len(heard) < 4 or not any(heard_with(line, 0) for line in self.recent_outputs):  # spoken while he spoke
+        # The loose match counts only for audio heard while he spoke, and only against the lines playing then: a line
+        # that had stopped just before they began used to count too.
+        said = " ".join(line for line in self.recent_outputs if heard_with(line, 0)).split()
+        if len(heard) < 4 or not said:
             return False
-        said = " ".join(line for line in self.recent_outputs if heard_with(line, ECHO_TAIL_S)).split()
         matcher = SequenceMatcher(None, heard, said, autojunk=False)
         return sum(block.size for block in matcher.get_matching_blocks()) >= 0.8 * len(heard)
 
@@ -882,7 +888,9 @@ class Session:
             )
             # Acoustic echo from a participant's loudspeaker is still human-attributed.
             normalized = re.sub(r"\W+", " ", text.lower()).strip()
-            if self.echo_of_own_words(normalized, utterance.started, utterance.ended):
+            # their speech, not the silence after it that closed the segment, is what can overlap his line
+            voiced = utterance.ended if getattr(utterance, "last_voiced", None) is None else utterance.last_voiced
+            if self.echo_of_own_words(normalized, utterance.started, voiced):
                 self.metrics["echo_dropped"] += 1
                 self.decision("discarded_echo", uid)
                 continue
@@ -1093,15 +1101,16 @@ class Session:
             if self.pending_response_task is asyncio.current_task():
                 self.pending_response_task = self.pending_response_user = None
 
-    def current(self, generation, uid, epoch):
+    def current(self, generation, uid, epoch, privacy=None):
         return (
             self.active
             and generation == self.generation
             and uid in self.participants
             and epoch == self.epochs[uid]
+            and (privacy is None or self.privacy_epoch(uid) == privacy)
         )
 
-    async def provider(self, kind, call):
+    async def provider(self, kind, call, current=None):
         # Canceled SDK executor work may run on. Keep its slot occupied until it
         # finishes: at most one outstanding provider job/type, never a task storm.
         lock = self.provider_slots[kind]
@@ -1109,6 +1118,10 @@ class Session:
 
         async def run():
             try:
+                # current: whether what the call is for still is, checked right before it is made, once the slot is
+                # free (an earlier job may have held it while their data deletion started); None when it no longer is
+                if current is not None and not current():
+                    return None
                 return await call()
             finally:
                 lock.release()
@@ -1124,16 +1137,18 @@ class Session:
         task.add_done_callback(finished)
         return await asyncio.wait_for(asyncio.shield(task), 90)
 
-    async def _speak_interruption_acknowledgement(self, uid, generation, epoch, start, line):
+    async def _speak_interruption_acknowledgement(self, uid, generation, epoch, start, line, privacy=None):
         """Play the brief reaction while the full answer is being generated."""
-        if not self.current(generation, uid, epoch):
+        if not self.current(generation, uid, epoch, privacy):
             return False
         self.state = State.SYNTHESIZING
         audio = self.reaction_audio.get(line) or await asyncio.wait_for(
-            self.provider("tts", lambda: self.synthesize(uid, line)),
+            self.provider(
+                "tts", lambda: self.synthesize(uid, line), lambda: self.current(generation, uid, epoch, privacy)
+            ),
             _INTERRUPT_ACK_TTS_TIMEOUT,
         )
-        if not self.current(generation, uid, epoch):
+        if not self.current(generation, uid, epoch, privacy):
             return False
         if not audio:
             raise RuntimeError("tts_unavailable")
@@ -1147,7 +1162,7 @@ class Session:
             )
         finally:
             self._acknowledgement_playing = False
-        if not delivered or not self.current(generation, uid, epoch):
+        if not delivered or not self.current(generation, uid, epoch, privacy):
             self.decision("playback_not_delivered", uid)
             return False
         self.completed += 1
@@ -1178,6 +1193,14 @@ class Session:
         from .personality import urgent
 
         start = time.monotonic()
+        # Their data deletion epoch as this answer began, carried through its reply and its voicing: once a deletion
+        # of their data starts, nothing made from what they said goes on to the reply generator or the voice
+        # provider. The deletion's own voice step drops the answer only once the deletion gets there.
+        privacy = self.privacy_epoch(uid) if self.privacy_epoch else None
+
+        def live():
+            return self.current(generation, uid, epoch, privacy)
+
         self.completed, self.total = 0, 0
         # An ordinary generated reply gets the mood/story length and the spoken cap, also when it carries incidental
         # context (an interruption, a reminder that they once left mid-speech). Lines a feature supplies, features
@@ -1244,7 +1267,7 @@ class Session:
             ):
                 return
             if audio_override is not None:
-                if self.current(generation, uid, epoch):
+                if live():
                     self.state = State.BOT_SPEAKING
                     await asyncio.wait_for(self.playback.play(audio_override), 2.5)
                 return
@@ -1253,12 +1276,12 @@ class Session:
             if acknowledge:
                 line = random.choice(_INTERRUPTION_LINES)
                 reply_task = asyncio.create_task(
-                    self.provider("llm", lambda: self.respond(uid, text, context))
+                    self.provider("llm", lambda: self.respond(uid, text, context), live)
                 )
                 self.metrics["interrupt_ack_attempted"] += 1
                 try:
                     acknowledged = await self._speak_interruption_acknowledgement(
-                        uid, generation, epoch, start, line
+                        uid, generation, epoch, start, line, privacy
                     )
                 except asyncio.CancelledError:
                     raise
@@ -1282,13 +1305,13 @@ class Session:
                     reply_override
                     if reply_override is not None
                     else await self.provider(
-                        "llm", lambda: self.respond(uid, text, context)
+                        "llm", lambda: self.respond(uid, text, context), live
                     )
                 )
             self.metrics["response_latency_ms"] = round(
                 (time.monotonic() - tick) * 1000
             )
-            if not self.current(generation, uid, epoch):
+            if not live():
                 self.metrics["dropped_stale_jobs"] += 1
                 return
             spoken = speakable(_MEMORY_LABEL.sub("", reply or ""))
@@ -1301,20 +1324,20 @@ class Session:
 
             def voice(part):
                 return asyncio.ensure_future(
-                    self.provider("tts", lambda: self.synthesize(uid, part))
+                    self.provider("tts", lambda: self.synthesize(uid, part), live)
                 )
 
             # Each piece used to be sent for synthesis only after the one before had finished playing, so he
             # went quiet between pieces. The next piece is now made while the current one plays.
             for index, part in enumerate(pieces):
-                if not self.current(generation, uid, epoch):
+                if not live():
                     return
                 self.state = State.SYNTHESIZING
                 tick = time.monotonic()
                 audio, upcoming = await (upcoming or voice(part)), None
                 # how long he waited, silent, for this piece
                 self.metrics["tts_latency_ms"] = round((time.monotonic() - tick) * 1000)
-                if not self.current(generation, uid, epoch):
+                if not live():
                     self.metrics["dropped_stale_jobs"] += 1
                     return
                 if feature_kind and not await self.feature_router.permit(
@@ -1359,7 +1382,7 @@ class Session:
                         self.said_at[said] = (began, time.monotonic())
                 audio = None
                 self.spoke_until = time.monotonic()
-                if not delivered or not self.current(generation, uid, epoch):
+                if not delivered or not live():
                     self.decision("playback_not_delivered", uid)
                     return
                 self.completed += 1

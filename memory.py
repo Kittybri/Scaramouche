@@ -432,7 +432,9 @@ class Memory:
             await db.commit()
         return previous_last_active
 
-    async def get_user(self, user_id: int) -> dict | None:
+    async def get_user(self, user_id: int, *, read_only: bool = False) -> dict | None:
+        """read_only: look without making their preferences row (voice synthesis, outside any write: it used to make
+        that row again after their deletion had finished)."""
         async with aiosqlite.connect(self.db_path, timeout=15.0) as db:
             async with db.execute("""
                 SELECT user_id,username,display_name,romance_mode,unrestricted_mode,proactive,allow_dms,
@@ -476,17 +478,19 @@ class Memory:
                     "weather_location": row[39] or "",
                     "adult_confirmed": bool(row[40]),
                 }
-        prefs = await self.get_user_preferences(user_id)
+        prefs = await self.get_user_preferences(user_id, read_only=read_only)
         user.update(prefs)
         return user
 
-    async def get_user_preferences(self, user_id: int) -> dict:
+    async def get_user_preferences(self, user_id: int, *, read_only: bool = False) -> dict:
+        """read_only: the defaults when they have no preferences row, without making one."""
         async with aiosqlite.connect(self.db_path, timeout=15.0) as db:
-            await db.execute(
-                "INSERT INTO user_preferences (user_id) VALUES (?) ON CONFLICT(user_id) DO NOTHING",
-                (user_id,),
-            )
-            await db.commit()
+            if not read_only:
+                await db.execute(
+                    "INSERT INTO user_preferences (user_id) VALUES (?) ON CONFLICT(user_id) DO NOTHING",
+                    (user_id,),
+                )
+                await db.commit()
             async with db.execute(
                 "SELECT voice_enabled,utility_mode,duo_autoplay,rp_depth,grudge_enabled,lullaby_enabled,lullaby_start_hour,home_presence_enabled,home_actions_enabled,home_alarms_enabled,voice_output_target FROM user_preferences WHERE user_id=?",
                 (user_id,),

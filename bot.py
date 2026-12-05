@@ -1978,6 +1978,28 @@ _VOICE_LOOK_IT_UP = re.compile(
     re.I,
 )
 _VOICE_REFUSED = re.compile(r"\b(?:don't|dont|do\s+not|never|no\s+need|not)\b", re.I)
+# A statement about someone or something: one or two words, then is/was/has/had or another verb a remark about someone
+# tends to use ("Pearl is at the hospital", "Pearl lives there", "her mom works there"), and a name's with where or how
+# they are ("Pearl's at the hospital"; not "Kyoto's weather"). Not a relative clause ("flights that are cheap").
+_STATEMENT = (
+    r"(?:(?:(?!(?:that|who|which)\b)[\w'-]+\s+){1,2}(?:is|are|was|were|has|have|had|isn't|aren't|wasn't|weren't|hasn't"
+    r"|haven't|hadn't|lives|lived|works|worked|studies|studied|moves|moved|goes|went|flies|flew|lands|landed|arrives"
+    r"|arrived|leaves|left|says|said|thinks|thought|wants|wanted|needs|needed|likes|liked|loves|loved|hates|hated|gets|got"
+    r"|comes|came|stays|stayed|visits|visited|knows|knew|tells|told|calls|called|texts|texted|meets|met|wins|won|loses"
+    r"|lost|feels|felt)"
+    r"|[\w-]+'s\s+(?:at|in|on|not|been|got|getting|going|gone|sick|ill|home|away|still|always|never|really|feeling"
+    r"|having|doing|working|staying))\b"
+)
+# Calling a search off: "Actually, don't search.", "Never mind", "No, don't.", "Forget it", "Scratch that"; not ruling
+# something out ("Don't search my address") or "never mind the rain"
+_SEARCH_CALLED_OFF = re.compile(
+    r"(?:(?:actually|wait|no|nah|nope|oh|um|uh|ok|okay|so|and|but|scaramouche|scara|wanderer)[\s,]+)*"
+    r"(?:never\s*mind|nvm|forget\s+(?:it|that|about\s+(?:it|that))|scratch\s+that|cancel(?:\s+(?:it|that|the\s+search))?"
+    r"|no\s+need|(?:don't|dont|do\s+not)(?:\s+(?:bother|do\s+(?:it|that)|search(?:\s+(?:for\s+)?(?:it|that|this))?"
+    r"|(?:look|check)(?:\s+(?:it|that|this))?\s+(?:up|online)|google(?:\s+(?:it|that|this))?))?)"
+    r"(?:[\s,]+(?:actually|then|anymore|after\s+all|please|for\s+now|scaramouche|scara|wanderer))*",
+    re.I,
+)
 # Where a query stops: at whatever they rule out ("Kyoto restaurants, but don't look up my address"), and at a
 # separate remark of their own ("tomorrow's weather, my appointment is at noon"); not inside a name ("Seattle,
 # Washington").
@@ -1987,23 +2009,37 @@ _QUERY_STOP = re.compile(
     r"|,?\s*\band\s+(?=(?:please\s+)?(?:don't|dont|do\s+not|not|never)\b)"
     r"|,\s*(?=(?:don't|dont|do\s+not|not|never|no)\b)"
     r"|\s+(?=please\s+(?:don't|dont|do\s+not|not|never)\b)"
-    # a remark of their own, also one joined on: "the weather, and my appointment is at noon", "the weather so I
-    # know what to wear"; not "flights to Kyoto and Osaka"
-    r"|,\s*(?:(?:and|so)\s+)?(?=(?:my|i|i'm|i'll|i've|i'd|we|we're|our|it's|that's|there's|he|she|they|also|btw)\b)"
-    r"|\s+(?:and|so)\s+(?=(?:my|i|i'm|i'll|i've|i'd|we|we're|we've|our)\b)"
+    # a remark of their own or about someone else, also one joined on: "the weather, and my appointment is at noon",
+    # "the weather so I know what to wear", "the weather, her flight lands at six", "the weather and she's at the
+    # hospital", "the weather, Pearl is at the hospital", "the weather, btw Pearl lives there"; not "flights to Kyoto and
+    # Osaka"
+    r"|,\s*(?:(?:and|so)\s+)?(?=(?:my|i|i'm|i'll|i've|i'd|we|we're|our|it's|that's|there's|he|she|they|his|her|their"
+    r"|also|btw|by\s+the\s+way|fyi|anyway)\b)"
+    r"|,\s*(?=" + _STATEMENT + r")"
+    r"|\s+(?:and|so)\s+(?=(?:my|i|i'm|i'll|i've|i'd|we|we're|we've|our|he|she|they)\b)"
     # their reason is not part of it: "tomorrow's weather, because my appointment is at noon", "..., since I'm out"
     r"|,\s*(?=(?:since|as|cause|cuz|coz)\b)"
     r"|\s+(?=(?:since|as|cause|cuz|coz)\s+(?:my|i|i'm|i'll|i've|we|we're|our|it's|there's)\b)",
     re.I,
 )
 # Where the next independent clause starts inside a sentence: "My appointment is at noon, what's the weather in
-# Kyoto" is a remark and then a question. Not inside a name ("Seattle, Washington").
+# Kyoto" is a remark and then a question, and so is "She's at the hospital, so is it raining in Kyoto". Not inside a
+# name ("Seattle, Washington").
 _NEXT_CLAUSE = re.compile(
     r",\s*(?=(?:what|what's|whats|where|where's|when|who|who's|how|which|why|is|are|was|were|does|do|did|can|could"
-    r"|will|would|should|my|i|i'm|i'll|i've|i'd|we|we're|our|it's|that's|there's|he|she|they|also|btw)\b)",
+    r"|will|would|should|my|i|i'm|i'll|i've|i'd|we|we're|our|it's|that's|there's|he|she|they|also|btw)\b"
+    r"|" + _STATEMENT + r")",
     re.I,
 )
 _ABOUT_THEMSELVES = re.compile(r"(?:my|i|i'm|i'll|i've|i'd|we|we're|we've|our|me)\b", re.I)
+# Nor is a remark about someone else, an aside, or any other statement: "she's at the hospital", "her flight lands at
+# six", "btw Pearl lives there", "Pearl is at the hospital", "there's a festival"
+_REMARK = re.compile(
+    r"(?:he|she|they|his|her|their|him|them|it's|that's|there's|also|btw|by\s+the\s+way|fyi|anyway)\b|" + _STATEMENT,
+    re.I,
+)
+# What asks something outright: "what's the weather in Kyoto"
+_ASKS = re.compile(r"(?:what|what's|whats|where|where's|when|who|who's|how|which|why)\b", re.I)
 # A sentence ends at . ! ? ; followed by a space or the end: not inside "3.5 miles", not after a title.
 _SENTENCE_BREAK = re.compile(r"((?<!\bMr)(?<!\bMrs)(?<!\bMs)(?<!\bDr)(?<!\bSt)[.!?;]+)(?=\s|$)", re.I)
 _NAMES_AND_FILLERS = re.compile(r"\b(?:hey|hi|ok|okay|so|and|but|please|just|scaramouche|scara|wanderer)\b", re.I)
@@ -2020,17 +2056,30 @@ def _query_part(text: str) -> str:
 
 
 def _search_subject(text: str) -> str:
-    """What "look it up" points at in this stretch of speech: the independent clause nearest to the request that is
-    not a remark about themselves, cut like a query said outright ("" if nothing is left: "Scara, my appointment is
-    at noon" has only his name and their own details)."""
+    """What "look it up" points at in this stretch of speech: a question asked outright, else the independent clause
+    nearest to the request; never a remark, about themselves or anyone else, and cut like a query said outright ("" if
+    nothing is left: "Scara, my appointment is at noon" has only his name and their own details, and "What's the
+    weather in Kyoto, she's at the hospital" asks about the weather)."""
     clauses = (_query_part(_ADDRESS_BEFORE.sub("", clause.strip(" ,"))) for clause in _NEXT_CLAUSE.split(text))
-    clauses = [clause for clause in clauses if clause and not _ABOUT_THEMSELVES.match(clause)]
-    return clauses[-1] if clauses else ""
+    clauses = [clause for clause in clauses
+               if clause and (_ASKS.match(clause) or not (_ABOUT_THEMSELVES.match(clause) or _REMARK.match(clause)))]
+    questions = [clause for clause in clauses if _ASKS.match(clause)]
+    return (questions or clauses or [""])[-1]
+
+
+def _after_called_off(text: str) -> str:
+    """What they said after they last called a search off ("Look up the weather. Actually, don't search." asks for
+    nothing; "Never mind. Look up flights to Osaka." for the flights); all of it when they did not."""
+    # also said without a pause: "... actually don't", "look up the weather in Kyoto never mind"; not before "cancel"
+    # or "forget" ("How do I cancel it? Look it up." asks something)
+    pieces = re.split(r"(?<=[,.!?;])\s+|\s+(?=(?:actually|wait|never\s*mind|nvm|scratch\s+that)\b)", text)
+    called_off = [index for index, piece in enumerate(pieces) if _SEARCH_CALLED_OFF.fullmatch(piece.strip(" ,.!?;"))]
+    return " ".join(pieces[called_off[-1] + 1:]) if called_off else text
 
 
 def _voice_search_request(text: str) -> tuple[bool, str]:
     """Whether they asked him to look something up aloud, and what exactly ("" when it is not clear what)."""
-    text = (text or "").replace("’", "'").replace("‘", "'")
+    text = _after_called_off((text or "").replace("’", "'").replace("‘", "'"))
     parts = _SENTENCE_BREAK.split(text)
     sentences = [(parts[i].strip(), "?" in (parts[i + 1] if i + 1 < len(parts) else ""))
                  for i in range(0, len(parts), 2) if parts[i].strip()]
@@ -2649,9 +2698,16 @@ async def _setup(ctx):
     except Exception as e:
         log_error("_setup", e); return None
 
+def _wipes_everything(topic) -> bool:
+    """!forget with no topic, or all/everything/me: the wipe of all their data (its confirmation button), not one
+    topic."""
+    return not topic or topic.strip().lower() in {"all", "everything", "me"}
+
+
 class ResetView(discord.ui.View):
     def __init__(self, uid):
         super().__init__(timeout=60); self.uid = uid
+        self.request_id = None  # the deletion this button started: its retry is for that one only
     @discord.ui.button(label="⚡ Wipe My Memory", style=discord.ButtonStyle.danger)
     async def confirm(self, interaction, button):
         try:
@@ -2660,7 +2716,15 @@ class ResetView(discord.ui.View):
             # answered first: Discord drops an answer that takes over three seconds, and the deletion may wait five
             # for a reply of theirs still being saved
             await interaction.response.defer()
+            if self.request_id and not await PRIVACY_DELETION.unfinished(self.request_id):
+                # Its deletion has finished since (it ran again by itself): pressed now, this button started a new
+                # one and deleted what they had said after the wipe.
+                button.disabled=True; button.label="✓ Memory Wiped"
+                await interaction.edit_original_response(
+                    content="Already wiped. The rest finished by itself; what you've said since stays.", view=self)
+                return
             result = await PRIVACY_DELETION.run(self.uid)
+            self.request_id = result.request_id
             if result.complete:
                 button.disabled=True; button.label="✓ Memory Wiped"
                 content=random.choice(["...Gone. Good.","Erased.","Wiped."])
@@ -3900,7 +3964,11 @@ async def _dispatch_message(message):
         deletion_pending = not admitted or await PRIVACY_DELETION.is_pending(message.author.id)
         if deletion_pending:
             command_name = command_ctx.command.name if command_ctx.command else ""
-            if not (is_command and command_name in {"forget", "persistence"}):
+            # Only the whole wipe (which retries the deletion) and the owner's diagnostic: forgetting one topic sets
+            # up their profile first, and sent while the deletion ran it made their account again after the deletion
+            # had passed it. The topic as the forget command reads it: the rest after its name.
+            topic = (message.content.split(None, 1)[1:] or [""])[0]
+            if not (is_command and (command_name == "persistence" or command_name == "forget" and _wipes_everything(topic))):
                 interaction.consume("privacy_deletion_pending", suppressed=True)
                 await message.reply(
                     "Your privacy deletion is still pending, so I won't create new memory. "
@@ -6148,7 +6216,7 @@ async def remember_cmd(ctx,*,text:str=None):
 @bot.command(name="forget")
 async def forget_cmd(ctx,*,topic:str=None):
     try:
-        if not topic or topic.strip().lower() in {"all","everything","me"}:
+        if _wipes_everything(topic):
             await ctx.send(random.choice(["Wipe my memory of you? Press the button.","Gone in an instant. If you're sure."]),view=ResetView(ctx.author.id))
             return
         await _setup(ctx)

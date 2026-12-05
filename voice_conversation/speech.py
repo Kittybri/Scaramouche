@@ -77,6 +77,9 @@ class Utterance:
     started: float
     ended: float
     epoch: int = 0
+    # When their last voiced frame came in. ended is when the segment closed, up to the 600 ms packet gap later:
+    # taken for the end of their speech, it made words they finished before he began a line count as its echo.
+    last_voiced: float | None = None
 
 
 @dataclass
@@ -84,6 +87,7 @@ class Segment:
     pcm: bytearray = field(default_factory=bytearray)
     start: float = 0
     last: float = 0
+    voiced: float = 0  # the last frame with speech in it
     speech_ms: int = 0
     silence_ms: int = 0
     run_ms: int = 0
@@ -122,6 +126,7 @@ class Segmenter:
         s.dense.append(speech)
         s.dense_best = max(s.dense_best, sum(s.dense))
         if speech:
+            s.voiced = now
             s.speech_ms += 20
             s.run_ms += 20
             s.silence_ms = 0
@@ -159,7 +164,7 @@ class Segmenter:
             # enough detector hits in total, but never a dense stretch: scattered noise, not words
             self.metrics["vad_noise_segments_dropped"] += 1
             return None
-        return Utterance(uid, bytes(s.pcm), s.start, now)
+        return Utterance(uid, bytes(s.pcm), s.start, now, last_voiced=s.voiced)
 
     def speaking(self):
         """People in the middle of real speech: an open candidate with a dense stretch, not just noise frames.
