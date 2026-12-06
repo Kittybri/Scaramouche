@@ -470,6 +470,15 @@ PARTNER_PAIR_KEY = "scaramouche::wanderer"
 BOT_RARE_PHRASES = RARE_PHRASES[BOT_NAME]
 _groq_keys = [k for k in [GROQ_API_KEY, GROQ_API_KEY_2, GROQ_API_KEY_3] if k]
 
+class ReplyWithdrawn(Exception):
+    """Raised before an external provider call once the user's data deletion started after this reply began."""
+
+
+def _still_theirs(request) -> bool:
+    check = getattr(request, "privacy_current", None)
+    return check is None or bool(check())
+
+
 class RotatingGroq:
     """Groq client that rotates API keys on rate limit errors."""
     def __init__(self):
@@ -497,14 +506,18 @@ class RotatingGroq:
     def chat(self):
         return self._client.chat
 
-    def call_with_retry(self, **kwargs):
+    def call_with_retry(self, *, still=None, **kwargs):
         """Try current key, rotate on rate limit, try remaining keys."""
+        if still is not None and not still():
+            raise ReplyWithdrawn()
         if not self._clients:
             raise RuntimeError("Groq provider is not configured")
         if str(kwargs.get("model", "")).startswith("openai/gpt-oss-"):
             kwargs.setdefault("reasoning_effort", CONFIG.provider_reasoning_effort)
         last_err = None
         for _ in range(len(self._clients)):
+            if still is not None and not still():
+                raise ReplyWithdrawn()
             try:
                 return self._client.chat.completions.create(**kwargs)
             except Exception as e:
@@ -1677,7 +1690,8 @@ async def _load_response_context(request, user, interaction):
     )
     await _enrich_response_context(context, world_context)
     _assemble_response_prompt(context)
-    await _mark_retrieved_memory_used(context)
+    if _still_theirs(context.request):
+        await _mark_retrieved_memory_used(context)
     return context
 
 
@@ -1716,7 +1730,8 @@ async def _enrich_response_context(context, world_context):
         request.user_message, derived.repeated_message_count,
     )
     if (context.interaction.allows("reverse_turing") and turing_hint
-            and eligible_for_joke(request.user_message) and random.random() < .18):
+            and eligible_for_joke(request.user_message) and random.random() < .18
+            and _still_theirs(request)):
         if await mem.consume_phrase(
                 f"user:{request.user_id}", "reverse_turing", 3 * 86400):
             fragments.behavioral.append(turing_hint)
@@ -1828,7 +1843,7 @@ async def _enrich_response_context(context, world_context):
         )
 
     if _wants_search(request):
-        context.grounding_bundle = await _grounded_search_bundle(_search_query(request))
+        context.grounding_bundle = await _search_for(request)
         context.search_sources = context.grounding_bundle.source_list
         fragments.factual.append(
             "FACT_MODE: accuracy and evidence come first; personality may add one brief remark"
@@ -1981,19 +1996,23 @@ _VOICE_REFUSED = re.compile(r"\b(?:don't|dont|do\s+not|never|no\s+need|not)\b", 
 # A statement about someone or something: one or two words, then is/was/has/had or another verb a remark about someone
 # tends to use ("Pearl is at the hospital", "Pearl lives there", "her mom works there"), and a name's with where or how
 # they are ("Pearl's at the hospital"; not "Kyoto's weather"). Not a relative clause ("flights that are cheap").
+_POSSESSIVE_STATE = (
+    r"\b(?!(?:what|who|where|when|how|why|which)'s\b)[\w-]+'s\s+"
+    r"(?:at|in|on|not|been|got|getting|going|gone|sick|ill|home|away|still|always|never|really|feeling"
+    r"|having|doing|working|staying)\b"
+)
 _STATEMENT = (
     r"(?:(?:(?!(?:that|who|which)\b)[\w'-]+\s+){1,2}(?:is|are|was|were|has|have|had|isn't|aren't|wasn't|weren't|hasn't"
     r"|haven't|hadn't|lives|lived|works|worked|studies|studied|moves|moved|goes|went|flies|flew|lands|landed|arrives"
     r"|arrived|leaves|left|says|said|thinks|thought|wants|wanted|needs|needed|likes|liked|loves|loved|hates|hated|gets|got"
     r"|comes|came|stays|stayed|visits|visited|knows|knew|tells|told|calls|called|texts|texted|meets|met|wins|won|loses"
-    r"|lost|feels|felt)"
-    r"|[\w-]+'s\s+(?:at|in|on|not|been|got|getting|going|gone|sick|ill|home|away|still|always|never|really|feeling"
-    r"|having|doing|working|staying))\b"
+    r"|lost|feels|felt)\b"
+    r"|" + _POSSESSIVE_STATE + r")"
 )
 # Calling a search off: "Actually, don't search.", "Never mind", "No, don't.", "Forget it", "Scratch that"; not ruling
 # something out ("Don't search my address") or "never mind the rain"
 _SEARCH_CALLED_OFF = re.compile(
-    r"(?:(?:actually|wait|no|nah|nope|oh|um|uh|ok|okay|so|and|but|scaramouche|scara|wanderer)[\s,]+)*"
+    r"(?:(?:actually|wait|no|nah|nope|oh|um|uh|ok|okay|so|and|but|please|scaramouche|scara|wanderer)[\s,]+)*"
     r"(?:never\s*mind|nvm|forget\s+(?:it|that|about\s+(?:it|that))|scratch\s+that|cancel(?:\s+(?:it|that|the\s+search))?"
     r"|no\s+need|(?:don't|dont|do\s+not)(?:\s+(?:bother|do\s+(?:it|that)|search(?:\s+(?:for\s+)?(?:it|that|this))?"
     r"|(?:look|check)(?:\s+(?:it|that|this))?\s+(?:up|online)|google(?:\s+(?:it|that|this))?))?)"
@@ -2015,8 +2034,8 @@ _QUERY_STOP = re.compile(
     # Osaka"
     r"|,\s*(?:(?:and|so)\s+)?(?=(?:my|i|i'm|i'll|i've|i'd|we|we're|our|it's|that's|there's|he|she|they|his|her|their"
     r"|also|btw|by\s+the\s+way|fyi|anyway)\b)"
-    r"|,\s*(?=" + _STATEMENT + r")"
-    r"|\s+(?:and|so)\s+(?=(?:my|i|i'm|i'll|i've|i'd|we|we're|we've|our|he|she|they)\b)"
+    r"|,\s*(?:(?:and|so)\s+)?(?=" + _STATEMENT + r")"
+    r"|\s+(?:and|so)\s+(?=(?:my|i|i'm|i'll|i've|i'd|we|we're|we've|our|he|she|they)\b|" + _POSSESSIVE_STATE + r")"
     # their reason is not part of it: "tomorrow's weather, because my appointment is at noon", "..., since I'm out"
     r"|,\s*(?=(?:since|as|cause|cuz|coz)\b)"
     r"|\s+(?=(?:since|as|cause|cuz|coz)\s+(?:my|i|i'm|i'll|i've|we|we're|our|it's|there's)\b)",
@@ -2072,7 +2091,11 @@ def _after_called_off(text: str) -> str:
     nothing; "Never mind. Look up flights to Osaka." for the flights); all of it when they did not."""
     # also said without a pause: "... actually don't", "look up the weather in Kyoto never mind"; not before "cancel"
     # or "forget" ("How do I cancel it? Look it up." asks something)
-    pieces = re.split(r"(?<=[,.!?;])\s+|\s+(?=(?:actually|wait|never\s*mind|nvm|scratch\s+that)\b)", text)
+    pieces = re.split(
+        r"(?<=[,.!?;])\s+|\s+(?=(?:actually|wait|never\s*mind|nvm|scratch\s+that|please\s+(?:don't|dont|do\s+not))\b)",
+        text,
+        flags=re.I,
+    )
     called_off = [index for index, piece in enumerate(pieces) if _SEARCH_CALLED_OFF.fullmatch(piece.strip(" ,.!?;"))]
     return " ".join(pieces[called_off[-1] + 1:]) if called_off else text
 
@@ -2149,6 +2172,13 @@ def _search_unclear(request) -> bool:
     return asked and not query
 
 
+async def _search_for(request):
+    """Run grounded web search only while the reply's privacy epoch is still current."""
+    if not _still_theirs(request):
+        raise ReplyWithdrawn()
+    return await _grounded_search_bundle(_search_query(request))
+
+
 async def _channel_context_for(request) -> str:
     """Recent conversation around the message: for a voice call, what was said aloud (no Discord fetch)."""
     if getattr(request, "voice_call", None):
@@ -2182,6 +2212,8 @@ async def _generate_character_reply(context):
     attempts = 0
     search_active = context.grounding_bundle is not None
     for attempt in range(CONFIG.response_attempts):
+        if not _still_theirs(context.request):
+            raise ReplyWithdrawn()
         attempts = attempt + 1
         messages = (
             [{"role": "system", "content": context.system_prompt}]
@@ -2193,11 +2225,12 @@ async def _generate_character_reply(context):
             return ai.call_with_retry(
                 model=GROQ_MODEL, max_completion_tokens=800,
                 messages=messages, temperature=0.9,
+                still=context.request.privacy_current,
             )
 
         try:
             response = await asyncio.get_event_loop().run_in_executor(None, _blocking)
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, ReplyWithdrawn):
             raise
         except Exception as exc:
             if not _configured_provider_error(exc):
@@ -2397,11 +2430,12 @@ async def _finalize_character_reply(generated, refreshed_user):
     reply = diversify_reply(
         BOT_NAME, strip_narration(generated.text), context.recent_replies,
     )
-    reply = await _apply_phrase_policy(
-        reply, context.recent_replies, user_id=context.request.user_id,
-        mood=(refreshed_user or context.user).get("mood", 0),
-        conflict_open=(refreshed_user or context.user).get("conflict_open", False),
-    )
+    if _still_theirs(context.request):
+        reply = await _apply_phrase_policy(
+            reply, context.recent_replies, user_id=context.request.user_id,
+            mood=(refreshed_user or context.user).get("mood", 0),
+            conflict_open=(refreshed_user or context.user).get("conflict_open", False),
+        )
     reply = suppress_repeated_name_opener(
         reply, context.request.display_name, context.recent_replies,
     )
@@ -2424,6 +2458,7 @@ async def get_response(user_id, channel_id, user_message, user, display_name,
         user_id, channel_id, user_message, display_name, author_mention,
         use_search, extra_context, is_owner, channel_obj, is_dm,
         prior_last_active, voice_call=voice_call,
+        privacy_current=lambda: PRIVACY_DELETION.write_epoch(user_id) == privacy_epoch,
     )
     interaction = interaction or current_or_classify(
         user_message, user, user_id=user_id, channel_id=channel_id, is_dm=is_dm,
@@ -2434,6 +2469,14 @@ async def get_response(user_id, channel_id, user_message, user, display_name,
         generated = await _generate_character_reply(context)
     except asyncio.CancelledError:
         raise
+    except ReplyWithdrawn:
+        logger.info("reply withdrawn before provider call: their data was deleted", extra={
+            "user_id": user_id, "subsystem": "privacy",
+        })
+        context = context or _minimal_response_context(request, user, interaction)
+        generated = GeneratedResponse(
+            fallback_reply(BOT_NAME, context.recent_replies), context, False, "", 0, True,
+        )
     except (sqlite3.OperationalError, sqlite3.IntegrityError) as exc:
         _response_error("load", exc, request, subsystem="persistence")
         context = _minimal_response_context(request, user, interaction)
@@ -2566,24 +2609,40 @@ async def _autonomous_character_generation(prompt: str, *, system: str, max_toke
 # ── Voice ─────────────────────────────────────────────────────────────────────
 async def get_audio_with_mood(
     text: str, mood: int, user: dict | None = None, *,
-    delivery_intent: str = "", voice_key: int = 0,
+    delivery_intent: str = "", voice_key: int = 0, still=None,
 ) -> bytes | None:
+    if still is not None and not still():
+        return None
     try:
         from voice_handler import get_audio_mooded
         previous = _voice_state_cache.get(int(voice_key or 0))
         state = resolve_voice_state(user, mood, delivery_intent=delivery_intent, previous=previous)
         _voice_state_cache[int(voice_key or 0)] = state
         styled = style_voice_text(strip_narration(text), state)
-        return await get_audio_mooded(styled, FISH_AUDIO_API_KEY, mood, state.category)
+        if still is not None and not still():
+            return None
+        return await get_audio_mooded(
+            styled, FISH_AUDIO_API_KEY, mood, state.category,
+            **({"still": still} if still is not None else {}),
+        )
     except Exception:
-        try: return await get_audio(strip_narration(text), FISH_AUDIO_API_KEY)
-        except Exception as e: log_error("get_audio_with_mood", e); return None
+        if still is not None and not still():
+            return None
+        try:
+            return await get_audio(
+                strip_narration(text), FISH_AUDIO_API_KEY,
+                **({"still": still} if still is not None else {}),
+            )
+        except Exception as e:
+            log_error("get_audio_with_mood", e); return None
 
 async def send_voice(
     channel, text, ref=None, mood=0, guild=None, user: dict | None = None,
-    *, delivery_intent: str = "", user_id: int | None = None,
+    *, delivery_intent: str = "", user_id: int | None = None, still=None,
 ):
     try:
+        if still is not None and not still():
+            return False
         if user and not user.get("voice_enabled", True):
             return False
         safe_text = tts_safe(text, guild)
@@ -2596,6 +2655,7 @@ async def send_voice(
         audio = await get_audio_with_mood(
             safe_text, mood, user=user, delivery_intent=delivery_intent,
             voice_key=int(user_id or getattr(channel, "id", 0) or 0),
+            **({"still": still} if still is not None else {}),
         )
         if not audio:
             logger.warning("voice provider returned no audio")
@@ -2716,14 +2776,17 @@ class ResetView(discord.ui.View):
             # answered first: Discord drops an answer that takes over three seconds, and the deletion may wait five
             # for a reply of theirs still being saved
             await interaction.response.defer()
-            if self.request_id and not await PRIVACY_DELETION.unfinished(self.request_id):
+            if self.request_id:
+                result = await PRIVACY_DELETION.retry(self.uid, self.request_id)
+            else:
+                result = await PRIVACY_DELETION.run(self.uid)
+            if result is None:
                 # Its deletion has finished since (it ran again by itself): pressed now, this button started a new
                 # one and deleted what they had said after the wipe.
                 button.disabled=True; button.label="✓ Memory Wiped"
                 await interaction.edit_original_response(
                     content="Already wiped. The rest finished by itself; what you've said since stays.", view=self)
                 return
-            result = await PRIVACY_DELETION.run(self.uid)
             self.request_id = result.request_id
             if result.complete:
                 button.disabled=True; button.label="✓ Memory Wiped"
@@ -4807,15 +4870,24 @@ async def _generate_normal_reply(message, interaction, prepared, extra_context):
 async def _apply_post_response_effects(message, interaction, prepared):
     """Optional state changes: failures are visible but never block delivery."""
     user = prepared.user
+    epoch = getattr(interaction, "privacy_epoch", None)
+
+    def still_current():
+        return epoch is None or (
+            not PRIVACY_DELETION.deleting(prepared.user_id)
+            and PRIVACY_DELETION.write_epoch(prepared.user_id) == epoch
+        )
 
     def still_theirs():
         # asked right before each save, after the classifier has answered: an inside joke classified while their
         # data was being deleted used to come back in both databases
-        return PRIVACY_DELETION.writes(prepared.user_id, getattr(interaction, "privacy_epoch", None))
+        return PRIVACY_DELETION.writes(prepared.user_id, epoch)
 
     try:
         if (user.get("affection", 0) >= 50 and not user.get("affection_nick")
                 and random.random() < .05):
+            if not still_current():
+                return
             nickname = await qai(
                 f"You've started calling {message.author.display_name} by a nickname. "
                 "Not nice but specific — reveals you've been paying attention. 1-4 words. "
@@ -4826,6 +4898,8 @@ async def _apply_post_response_effects(message, interaction, prepared):
                     if may_write:
                         await mem.set_affection_nick(prepared.user_id, nickname.strip('"\''))
         if user.get("mood", 0) <= -8 and not user.get("grudge_nick"):
+            if not still_current():
+                return
             nickname = await qai(
                 f"You have a grudge against {message.author.display_name}. ONE degrading "
                 "nickname. 1-3 words.", 20,
@@ -4835,6 +4909,8 @@ async def _apply_post_response_effects(message, interaction, prepared):
                     if may_write:
                         await mem.set_grudge_nick(prepared.user_id, nickname.strip('"\''))
         if len(prepared.content) > 20 and random.random() < .04:
+            if not still_current():
+                return
             check = await qai(
                 f"Is this quotable as a running inside joke? '{prepared.content[:100]}' "
                 "YES or NO only.", 10,
@@ -4893,6 +4969,8 @@ async def _run_home_roommate_side_effect(
 
 async def _deliver_normal_reply(message, interaction, prepared, reply):
     mood = prepared.user.get("mood", 0)
+    epoch = getattr(interaction, "privacy_epoch", None)
+    still = (lambda: PRIVACY_DELETION.write_epoch(prepared.user_id) == epoch) if epoch is not None else None
     reference = prepared.reference_message
     reply_to_self_audio = bool(
         getattr(getattr(reference, "author", None), "id", 0) == getattr(bot.user, "id", 0)
@@ -4927,6 +5005,7 @@ async def _deliver_normal_reply(message, interaction, prepared, reply):
                 delivery_intent=(
                     "protective concern" if interaction.safety.protective else ""
                 ),
+                **({"still": still} if still is not None else {}),
             )
             if sent:
                 await _record_assistant_delivery(
@@ -4948,11 +5027,12 @@ async def _deliver_normal_reply(message, interaction, prepared, reply):
             message.channel, random.choice(["...", "Tch.", "Hmph."]),
             mood=mood, guild=message.guild, user=prepared.user,
             user_id=prepared.user_id,
+            **({"still": still} if still is not None else {}),
         )
     # Strip first, then turn @Name into real mentions (the other order deleted every mention it had just made).
     original_reply = resolve_mentions(strip_narration(reply), message.guild if message.guild else None)
     display_reply = original_reply
-    if eligible_for_silent_judge(prepared.content) and random.random() < .003:
+    if eligible_for_silent_judge(prepared.content) and random.random() < .003 and (still is None or still()):
         try:
             glitch_allowed = await mem.consume_phrase(
                 f"user:{prepared.user_id}", "bounded_glitch", 5 * 86400,

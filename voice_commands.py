@@ -70,10 +70,17 @@ _TAKEN_BACK = re.compile(
     r"\b(?:never\s*mind|nvm|changed\s+my\s+mind|scratch\s+that|cancel\s+(?:it|that)|jk|just\s+kidding|i'm\s+kidding"
     r"|(?<!don't\s)(?<!dont\s)(?<!not\s)forget\s+(?:it|that|about\s+it)"
     r"|(?:don't|dont|do\s+not)\s+(?:join|come|bother|do\s+(?:it|that))"
-    r"|(?:actually|wait)\s+(?:no|nope|nah|don't|dont))\b"
+    r"|(?:actually|wait)\s+(?:please\s+)?(?:no|nope|nah|don't|dont|do\s+not))\b"
     # or a bare no as all that follows: "and no", "so nah", "and don't, actually"
-    r"|^(?:and|so)\s+(?:no|nope|nah|don't|dont)\b(?:\s+(?:actually|wait|thanks))?[?!.\s]*$"
+    r"|^(?:and|so)\s+(?:no|nope|nah|don't|dont|do\s+not)\b(?:\s+(?:actually|wait|thanks))?$"
+    r"|\bplease\s+(?:don't|dont|do\s+not)$|^(?:don't|dont|do\s+not)$"
 )
+
+
+def _taken_back(then: str) -> bool:
+    """Normalize pause punctuation before checking whether the trailing clause takes the invitation back."""
+    cleaned = " ".join(re.sub(r"[.…—–\-!?]", " ", then or "").split())
+    return bool(_TAKEN_BACK.search(cleaned))
 
 
 @functools.cache
@@ -108,7 +115,7 @@ def join_intent(text, name, in_voice=False):
     for invitation, then in invitations:
         for form in _asking(self_names, invitation, then):
             match = form.fullmatch(text)
-            if match and not (then and _TAKEN_BACK.search(match.group("then") or "")):
+            if match and not (then and _taken_back(match.group("then") or "")):
                 return True
     return False
 

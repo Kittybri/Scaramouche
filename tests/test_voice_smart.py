@@ -759,6 +759,15 @@ def test_an_unclear_look_it_up_reaches_him_as_a_question_to_ask(runtime, monkeyp
     ("Look up the weather in Kyoto, and her flight lands at six", "the weather in Kyoto"),
     ("Look up the weather in Kyoto, Pearl's mom lives there", "the weather in Kyoto"),
     ("Look up pharmacies in Kyoto, Pearl's sick", "pharmacies in Kyoto"),
+    # ASTRA's review of 83ae5c5 (#5): "and" before a statement is cut on both paths
+    ("What's the weather in Kyoto, and Pearl's sick. Look it up.", "What's the weather in Kyoto"),
+    ("What's the weather in Kyoto, and Pearl's at the hospital. Look it up.", "What's the weather in Kyoto"),
+    ("What's the weather in Kyoto, and Pearl's mom is at the hospital. Look it up.", "What's the weather in Kyoto"),
+    ("Look up the weather in Kyoto, and Pearl's sick", "the weather in Kyoto"),
+    ("Look up the weather in Kyoto, and Pearl's at the hospital", "the weather in Kyoto"),
+    ("Look up the weather in Kyoto, and Pearl's mom is at the hospital", "the weather in Kyoto"),
+    ("Look up the weather in Kyoto, so Pearl's mom gets medicine", "the weather in Kyoto"),
+    ("Look up the weather in Kyoto and Pearl's sick", "the weather in Kyoto"),
     # what still searches as before
     ("Kyoto weather tomorrow. Look it up.", "Kyoto weather tomorrow"),
     ("Where is the museum? Look it up.", "Where is the museum"),
@@ -766,6 +775,9 @@ def test_an_unclear_look_it_up_reaches_him_as_a_question_to_ask(runtime, monkeyp
     ("Kyoto's weather tomorrow. Look it up.", "Kyoto's weather tomorrow"),
     ("Look up the weather in Seattle, Washington", "the weather in Seattle, Washington"),
     ("Look up flights to Kyoto and Osaka", "flights to Kyoto and Osaka"),
+    ("Look up how big Tokyo and Osaka are", "how big Tokyo and Osaka are"),
+    ("Look up the weather in Kyoto and what's on in Osaka", "the weather in Kyoto and what's on in Osaka"),
+    ("Look up the movie and what's in it", "the movie and what's in it"),
 ])
 def test_look_it_up_never_searches_a_remark_about_someone_else(runtime, monkeypatch, message, query):
     _, search = _enriched(runtime, monkeypatch, message, {"length": "long", "transcript": ""})
@@ -822,6 +834,17 @@ def test_he_asks_what_to_look_up_when_only_a_remark_comes_before_it(runtime, mes
     ("Look up how to cancel it", "how to cancel it"),
     ("Look up the album Nevermind by Nirvana", "the album Nevermind by Nirvana"),
     ("Don't search for my address. Look up the weather.", "the weather"),
+    # ASTRA's review of 83ae5c5 (#6): polite cancellations and unpunctuated capitalized "Never mind"
+    ("Look up the weather in Kyoto. Please don't search.", None),
+    ("Look up the weather in Kyoto. Actually, please don't.", None),
+    ("Look up the weather in Kyoto. Please don't look it up.", None),
+    ("What's the weather in Kyoto? Look it up. Please don't look it up.", None),
+    ("Look up the weather in Kyoto, please don't search.", None),
+    ("Look up the weather in Kyoto please don't search", None),
+    ("Look up the weather in Kyoto Never mind", None),
+    # ruling something out politely is still not calling the search off
+    ("Look up the weather in Kyoto, please don't include my address", "the weather in Kyoto"),
+    ("Look up the weather in Kyoto, please don't search my address", "the weather in Kyoto"),
 ])
 def test_a_search_they_call_off_is_not_made(runtime, monkeypatch, message, query):
     _, search = _enriched(runtime, monkeypatch, message, {"length": "long", "transcript": ""})
@@ -834,6 +857,8 @@ def test_a_search_they_call_off_is_not_made(runtime, monkeypatch, message, query
 def test_a_search_they_called_off_is_not_asked_about_either(runtime):
     call = {"length": "short", "transcript": ""}
     for message in ("Look up the weather in Kyoto. Actually, don't search.", "What's the weather? Look it up. Never mind.",
-                    "What's the weather in Kyoto? Look it up. Actually, don't look it up."):
+                    "What's the weather in Kyoto? Look it up. Actually, don't look it up.",
+                    "Look up the weather in Kyoto. Please don't search.",
+                    "What's the weather in Kyoto? Look it up. Please don't look it up."):
         assert not runtime._search_unclear(_request(runtime, message, call)), message
         assert not runtime._wants_search(_request(runtime, message, call)), message

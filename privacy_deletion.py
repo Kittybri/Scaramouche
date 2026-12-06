@@ -53,6 +53,9 @@ class PrivacyDeletionCoordinator:
         # runs again (_redo: whose deletion must, _finishers: the task doing it).
         self._redo = set()
         self._finishers = {}
+        # Per-person lock so deletions for the same person run one at a time; deleted when idle so a lock never
+        # outlives the event loop it was created in (Python 3.9).
+        self._turns = {}
 
     def write_epoch(self, user_id: int) -> int:
         """Take this when a reply for the user starts; pass it to writes() when the reply saves anything."""
@@ -86,6 +89,22 @@ class PrivacyDeletionCoordinator:
         of theirs is running (one that is running runs it again itself, at its end, if it still must)."""
         return user_id in self._redo and not self._writers[user_id] and not self._deleting[user_id]
 
+    @contextlib.asynccontextmanager
+    async def _turn(self, user_id: int):
+        """Serialize deletions of one person; other people run concurrently."""
+        turn = self._turns.get(user_id)
+        if turn is None:
+            turn = [asyncio.Lock(), 0]
+            self._turns[user_id] = turn
+        turn[1] += 1
+        try:
+            async with turn[0]:
+                yield
+        finally:
+            turn[1] -= 1
+            if turn[1] <= 0 and self._turns.get(user_id) is turn:
+                del self._turns[user_id]
+
     def _finish_later(self, user_id: int) -> None:
         if user_id not in self._finishers:  # also the task's reference, so it is not collected while it runs
             self._finishers[user_id] = asyncio.get_running_loop().create_task(self._finish(user_id))
@@ -94,7 +113,7 @@ class PrivacyDeletionCoordinator:
         """Run a deletion again now that the writes it could not wait for are done."""
         try:
             if self._owed(user_id):  # still: someone may have started a deletion or a write meanwhile
-                await self.run(user_id)  # alone, with nothing under way: it deletes all there is
+                await self.run(user_id, create=False)  # alone, with nothing under way: never creates a second job
         except Exception as exc:
             log.exception("privacy deletion rerun failed", extra={
                 "user_id": user_id, "error_category": type(exc).__name__,
@@ -167,18 +186,30 @@ class PrivacyDeletionCoordinator:
         finally:
             await db.close()
 
-    async def _load_or_create(self, user_id: int) -> tuple[str, dict]:
+    async def _load_or_create(
+        self, user_id: int, retried: str | None = None, *, create: bool = True,
+    ) -> tuple[str, dict] | None:
         db = await self._connect()
         try:
             await db.execute("BEGIN IMMEDIATE")
-            row = await (await db.execute(
-                "SELECT request_id,stages_json FROM privacy_deletion_jobs "
-                "WHERE user_id=? AND status IN ('PENDING','IN_PROGRESS','RETRYABLE') "
-                "ORDER BY created_at DESC LIMIT 1", (user_id,),
-            )).fetchone()
+            if retried is not None:
+                row = await (await db.execute(
+                    "SELECT request_id,stages_json FROM privacy_deletion_jobs "
+                    "WHERE request_id=? AND user_id=? AND status IN ('PENDING','IN_PROGRESS','RETRYABLE') "
+                    "LIMIT 1", (retried, user_id),
+                )).fetchone()
+            else:
+                row = await (await db.execute(
+                    "SELECT request_id,stages_json FROM privacy_deletion_jobs "
+                    "WHERE user_id=? AND status IN ('PENDING','IN_PROGRESS','RETRYABLE') "
+                    "ORDER BY created_at DESC LIMIT 1", (user_id,),
+                )).fetchone()
             now = time.time()
             if row:
                 request_id, stages = row[0], json.loads(row[1] or "{}")
+            elif retried is not None or not create:
+                await db.rollback()
+                return None
             else:
                 request_id, stages = uuid.uuid4().hex, {}
                 await db.execute(
@@ -216,22 +247,31 @@ class PrivacyDeletionCoordinator:
         finally:
             await db.close()
 
-    async def run(self, user_id: int) -> DeletionResult:
+    async def _delete(
+        self, user_id: int, retried: str | None = None, *, create: bool = True,
+    ) -> DeletionResult | None:
+        await self._settle_writes(user_id)
+        # A write admitted before this deletion and still running could save after it: delete now anyway, but
+        # leave the deletion queued until that write is done and every stage has run again.
+        unfinished = bool(self._writers[user_id])
+        was_redo = user_id in self._redo
+        if unfinished:
+            self._redo.add(user_id)
+        else:
+            # Under _turn(user_id), with no write under way (none can start now): this run deletes all there is, so
+            # nothing is owed after it, also if a stage fails (that stays queued for a retry, as any deletion does).
+            self._redo.discard(user_id)
+        result = await self._run(user_id, final=not unfinished, retried=retried, create=create)
+        if result is None and unfinished and not was_redo:
+            self._redo.discard(user_id)
+        return result
+
+    async def run(self, user_id: int, *, create: bool = True) -> DeletionResult | None:
         self._epochs[user_id] += 1
         self._deleting[user_id] += 1
         try:
-            await self._settle_writes(user_id)
-            # A write admitted before this deletion and still running could save after it: delete now anyway, but
-            # leave the deletion queued until that write is done and every stage has run again.
-            unfinished = bool(self._writers[user_id])
-            if unfinished:
-                self._redo.add(user_id)
-            elif self._deleting[user_id] == 1:
-                # alone, with no write under way (none can start now): this run deletes all there is, so nothing is
-                # owed after it, also if a stage fails (that stays queued for a retry, as any deletion does). Kept
-                # while another deletion of theirs runs: that one may still be about to leave the deletion queued.
-                self._redo.discard(user_id)
-            return await self._run(user_id, final=not unfinished)
+            async with self._turn(user_id):
+                return await self._delete(user_id, create=create)
         finally:
             self._deleting[user_id] -= 1
             if self._deleting[user_id] <= 0:
@@ -239,8 +279,31 @@ class PrivacyDeletionCoordinator:
             if self._owed(user_id):
                 self._finish_later(user_id)  # the writes it could not wait for ended while it ran
 
-    async def _run(self, user_id: int, *, final: bool = True) -> DeletionResult:
-        request_id, completed = await self._load_or_create(user_id)
+    async def retry(self, user_id: int, request_id: str) -> DeletionResult | None:
+        """Retry only this unfinished deletion request; never create a job or bump the epoch if it finished."""
+        if not await self.unfinished(request_id):
+            return None
+        async with self._turn(user_id):
+            if not await self.unfinished(request_id):
+                return None
+            self._epochs[user_id] += 1
+            self._deleting[user_id] += 1
+            try:
+                return await self._delete(user_id, retried=request_id)
+            finally:
+                self._deleting[user_id] -= 1
+                if self._deleting[user_id] <= 0:
+                    del self._deleting[user_id]
+                if self._owed(user_id):
+                    self._finish_later(user_id)
+
+    async def _run(
+        self, user_id: int, *, final: bool = True, retried: str | None = None, create: bool = True,
+    ) -> DeletionResult | None:
+        loaded = await self._load_or_create(user_id, retried=retried, create=create)
+        if loaded is None:
+            return None
+        request_id, completed = loaded
         if not final:
             completed = {}  # every stage runs now, for whatever is there already
         # Not final: a write still under way may save into any stage's tables, so no stage is recorded as done

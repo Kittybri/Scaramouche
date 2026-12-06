@@ -72,7 +72,7 @@ and failure messages, but is not a prerequisite to connect.
 Starting a session automatically includes eligible humans who are already in the
 channel. Eligible humans who arrive later are included automatically and receive
 a bounded in-character greeting when the
-bot is free. A greeting waits up to 20 seconds for a free playback slot. Every
+bot is free (skipped while a privacy deletion for that person is running or unfinished). A greeting waits up to 20 seconds for a free playback slot. Every
 greeting says the human's display name; a return during the
 same bot session uses a distinct rejoin line (about half of arrivals get no greeting). A newcomer he greeted may
 answer for 30 seconds from when his greeting finished playing (a greeting that never played opens no such window,
@@ -92,7 +92,8 @@ someone they talk about ("Join VC and tell Scara to come too", "Join VC so we ca
 follows the invitation may say why or what for, also with a "no" or "don't" in it ("Scara, join the voice channel
 and tell me what happened", "Scara, join VC because I have no one to talk to", "Scara, join VC and don't forget to
 say hello"), but not take it back ("Scara, join vc and no, I changed my mind", "... and never mind", "... and actually
-don't join"). Asked from outside voice, he picks only a room the person asking could join themselves.
+don't join", "... and keep me company. Wait... no.", "... and keep me company. Actually, please don't.", "... and
+wait—no!", "... and actually do not."). Asked from outside voice, he picks only a room the person asking could join themselves.
 The bounded participant limit remains enforced. `!voice on/off` controls voice-note
 output when there is no live session; during a live session, `!voice off` is a
 legacy alias that ends the whole session, not a per-person setting.
@@ -192,15 +193,18 @@ btw Pearl lives there. Look it up." look up only the weather). When that is not 
 only a remark just before it, or something they ruled out), nothing is searched and he asks what they want looked up
 instead of guessing. A query stops at a remark of their own or about someone else, an aside or a reason, also one
 joined on with "and" or "so" ("tomorrow's weather, my appointment is at noon", "the weather, and my appointment is at
-noon", "the weather, Pearl lives in Kyoto", "the weather, by the way she's at the hospital", "tomorrow's weather
+noon", "the weather, Pearl lives in Kyoto", "the weather in Kyoto, and Pearl's sick", "the weather in Kyoto, and Pearl's
+mom is at the hospital", "the weather, by the way she's at the hospital", "tomorrow's weather
 because I'm going out", "the weather so I know what to wear"), and at a refusal, also a polite one ("the weather,
 please don't include my address"), but not inside a number or a name ("3.5 miles", "Seattle, Washington") or at an
-"and" of the query ("flights to Kyoto and Osaka"); his name is not part of it ("Look up the weather, Scara"). The
+"and" of the query ("flights to Kyoto and Osaka", "how big Tokyo and Osaka are"); his name is not part of it ("Look up the weather, Scara"). The
 subject of "look it up" is cut the same way, and his name alone is no subject ("Scara, my appointment is at noon. Look
 it up." asks what to look up). A search they call off is not made ("Look up the weather in Kyoto. Actually, don't
-search.", "..., never mind", also said without a pause: "... in Kyoto never mind"), and they are not asked what to
+search.", "Look up the weather in Kyoto. Please don't search.", "Look up the weather in Kyoto. Actually, please don't.",
+"..., never mind", also said without a pause: "... in Kyoto Never mind", "... in Kyoto please don't search"), and they are not asked what to
 look up either; what they ask for after calling one off stands ("Never mind, look up flights to Osaka."), and ruling
-something out or asking about it is not calling it off ("Don't search my address.", "never mind the rain", "How do I
+something out or asking about it is not calling it off ("Don't search my address.", "Look up the weather in Kyoto,
+please don't include my address", "never mind the rain", "How do I
 cancel it? Look it up.").
 Before text-to-speech, links (a Markdown link keeps its text), mentions, markdown, numbered-list markers and
 bullets and emoji are removed, "2 * 3" is read as "2 times 3", and the reply is cut within 300 characters (short),
@@ -244,21 +248,28 @@ Privacy deletion and `!forget` also remove that person's lines from any live cal
 theirs still queued or being transcribed, and a warning he still owed them, so it cannot come back after the
 deletion. A reply that was already being made for them when their deletion started (a voice reply keeps being
 generated after the call cancels it) saves nothing of theirs afterwards: not their message, mood or milestones,
-and not what he says to them; this holds for text replies too. Once their deletion has started, nothing more of
-what they said goes to the reply generator or the voice provider, also for an answer begun before it or one waiting
-for a provider still busy with an earlier job, and voicing a line (or reading their mood for it) only reads their
-profile, never makes it again. The deletion waits up to 5 seconds for a save already under way, so that it is deleted
-with the rest. A save still under way after that: the deletion deletes
-everything there is, stays queued, and runs again by itself once that save is done (the wipe button says so). Such
-a save is the handling of a text message, from when it arrives until its reply and effects (inside jokes,
-nicknames, a callback memory) are done, and a voice reply, from when he starts making it. While a deletion runs or
-is left unfinished, nothing new is made or saved for them, in the call or in text. If the bot restarts before the
-deletion has run again, it stays queued until they confirm the wipe again (`!forget all`).
+and not what he says to them; this holds for text replies too (including phrase-cooldown records). Once their deletion
+has started, nothing more of what they said goes to the search provider, the reply generator (checked again after
+context loading, before every retry draft, and before every API-key rotation), post-response AI checks, or any voice
+provider (Fish or its Google text-to-speech fallback, including after a Fish failure or empty audio), also for an answer
+begun before it or one waiting for a provider still busy with an earlier job, and voicing a line (or reading their mood
+for it) only reads their profile, never makes it again. Deletions for one person run one at a time; a retry button
+reruns only its own unfinished request (never creating a new job after the automatic rerun finished) and the automatic
+rerun never creates a new job either. The deletion waits up to 5 seconds for a save already under way, so that it is
+deleted with the rest. A save still under way after that: the deletion deletes everything there is, stays queued, and
+runs again by itself once that save is done (the wipe button says so). Such a save is the handling of a text message,
+from when it arrives until its reply and effects (inside jokes, nicknames, a callback memory) are done, and a voice
+reply, from when he starts making it. While a deletion runs or is left unfinished, nothing new is made, greeted, added to
+the call transcript, passed to VC features, or saved for them, in the call or in text (spoken stop/leave controls still
+work). If the bot restarts before the deletion has run again, it stays queued until they confirm the wipe again
+(`!forget all`).
 
 Self/other-bot identity filtering prevents bot-to-bot STT loops. A small exact-text
 echo guard also rejects repeated output while that line plays or within 3 seconds after it ended (someone saying
-his words later is talking, not echo, also once he has said something else since), never a line whose playback did
-not start (including one Discord refused to play), and a line cut short for 3 seconds from when it stopped. A near
+his words later is talking, not echo, also once he has said something else since; repeating an identical line keeps a
+bounded record of each occurrence's playing interval so audio overlapping an earlier playback still counts as echo),
+never a line whose playback did not start (including one Discord refused to play, restoring the earlier interval), and a
+line cut short for 3 seconds from when it stopped. A near
 match (misheard, or across two of his lines) counts only for speech heard while he spoke, compared only with the
 lines playing then. Both compare when that speech began and ended (its last voiced moment, not the 600 ms of silence
 that closed it) with when each line played: a transcript that comes in after he has begun a line is not that

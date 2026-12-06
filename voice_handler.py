@@ -24,13 +24,15 @@ _local = threading.local()
 _RECONNECT_ERRORS = (httpx.RemoteProtocolError, httpx.ConnectError, httpx.ReadError, httpx.WriteError)
 
 
-def _fish_post(payload: bytes, headers: dict) -> httpx.Response:
+def _fish_post(payload: bytes, headers: dict, *, still=None) -> httpx.Response | None:
     """POST to Fish over a connection kept open per worker thread.
 
     A new connection (and TLS handshake) for every piece of a reply added to every pause in his speech. A kept
     connection the server has since closed is retried once on a fresh one; timeouts are not retried.
     """
     for attempt in (1, 2):
+        if still is not None and not still():
+            return None
         client = getattr(_local, "client", None)
         if client is None:
             client = _local.client = httpx.Client(timeout=60, limits=httpx.Limits(keepalive_expiry=30))
@@ -43,7 +45,11 @@ def _fish_post(payload: bytes, headers: dict) -> httpx.Response:
                 raise
 
 
-def _fish_tts_blocking(text: str, api_key: str, chunk_length: int = 220, *, speed: float = 1.0) -> bytes | None:
+def _fish_tts_blocking(
+    text: str, api_key: str, chunk_length: int = 220, *, speed: float = 1.0, still=None,
+) -> bytes | None:
+    if still is not None and not still():
+        return None
     try:
         request = {
             "text":         text[:1500],
@@ -62,7 +68,9 @@ def _fish_tts_blocking(text: str, api_key: str, chunk_length: int = 220, *, spee
             "content-type":  "application/msgpack",
             "model":         "s2-pro",
         }
-        resp = _fish_post(payload, headers)
+        resp = _fish_post(payload, headers, still=still) if still is not None else _fish_post(payload, headers)
+        if resp is None:
+            return None
         if resp.status_code == 200:
             log.debug("Fish Audio response received", extra={"audio_bytes": len(resp.content)})
             return resp.content
@@ -73,8 +81,16 @@ def _fish_tts_blocking(text: str, api_key: str, chunk_length: int = 220, *, spee
         return None
 
 
-async def generate_tts_fish_audio(text: str, api_key: str, chunk_length: int = 220) -> bytes | None:
+async def generate_tts_fish_audio(
+    text: str, api_key: str, chunk_length: int = 220, *, still=None,
+) -> bytes | None:
+    if still is not None and not still():
+        return None
     loop = asyncio.get_event_loop()
+    if still is not None:
+        return await loop.run_in_executor(
+            None, lambda: _fish_tts_blocking(text, api_key, chunk_length, still=still),
+        )
     return await loop.run_in_executor(None, _fish_tts_blocking, text, api_key, chunk_length)
 
 
@@ -99,10 +115,17 @@ async def generate_tts_gtts(text: str) -> bytes | None:
         return None
 
 
-async def get_audio(text: str, fish_audio_key: str) -> bytes | None:
+async def get_audio(text: str, fish_audio_key: str, *, still=None) -> bytes | None:
+    if still is not None and not still():
+        return None
     if fish_audio_key:
-        audio = await generate_tts_fish_audio(text, fish_audio_key)
-        if audio: return audio
+        audio = await generate_tts_fish_audio(
+            text, fish_audio_key, **({"still": still} if still is not None else {}),
+        )
+        if audio:
+            return audio
+    if still is not None and not still():
+        return None
     return await generate_tts_gtts(text)
 
 
@@ -147,7 +170,11 @@ def _style_tts_text(text: str, style: str = "guarded") -> str:
     return styled if len(styled) <= 1500 else cleaned
 
 
-async def get_audio_mooded(text: str, fish_audio_key: str, mood: int = 0, style: str = "guarded") -> bytes | None:
+async def get_audio_mooded(
+    text: str, fish_audio_key: str, mood: int = 0, style: str = "guarded", *, still=None,
+) -> bytes | None:
+    if still is not None and not still():
+        return None
     if not fish_audio_key:
         return await generate_tts_gtts(text)
     # Fish's chunk_length is a generation/buffering control, not speech speed.
@@ -156,12 +183,21 @@ async def get_audio_mooded(text: str, fish_audio_key: str, mood: int = 0, style:
     speed = _delivery(style)[1]
 
     def _blocking():
+        if still is not None and not still():
+            return None
+        if still is not None:
+            return _fish_tts_blocking(styled_text, fish_audio_key, chunk, speed=speed, still=still)
         return _fish_tts_blocking(styled_text, fish_audio_key, chunk, speed=speed)
 
     try:
         audio = await asyncio.get_event_loop().run_in_executor(None, _blocking)
-        if audio: return audio
+        if audio:
+            return audio
+        if still is not None and not still():
+            return None
         return await generate_tts_gtts(text)
     except Exception as e:
         log.warning("mooded voice generation failed", extra={"error_category": type(e).__name__})
+        if still is not None and not still():
+            return None
         return await generate_tts_gtts(text)

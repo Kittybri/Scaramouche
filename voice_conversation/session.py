@@ -383,6 +383,7 @@ class Session:
         mood_of=None,
         name_of=None,
         privacy_epoch=None,
+        deletion_pending=None,
     ):
         self.channel_id, self.initiator, self.name = channel_id, initiator, name.lower()
         self.backend, self.stt, self.playback = backend, stt, playback
@@ -401,6 +402,8 @@ class Session:
         # uid -> their data deletion epoch, which moves on as a deletion of their data starts: an answer is current
         # only while it stays what it was when the answer began
         self.privacy_epoch = privacy_epoch
+        # async uid -> whether a deletion for them is running or left unfinished (nothing new enters transcript/features)
+        self.deletion_pending = deletion_pending
         # What was said aloud in the call lately, by everyone in it and by him: (time, uid or None for him, text).
         # His replies only saw his one-on-one history with the speaker, so in a group call he lost track.
         self.call_log = deque(maxlen=14)
@@ -437,9 +440,10 @@ class Session:
         self.reported_failures = set()
         self.recent_outputs = deque(maxlen=4)
         self.spoke_until = 0.0  # when the bot's last spoken line finished playing
-        # each remembered line's own (began, ended) playing time, ended None while it plays: one shared time made
-        # an old line "just said" again whenever he said anything else
+        # each remembered line's latest (began, ended) playing time, ended None while it plays, plus a bounded deque
+        # of every remembered occurrence's interval so repeating the same line does not lose the earlier one's timing
         self.said_at = {}
+        self.said_intervals = {}
         self.feature_router = None
 
     def busy(self):
@@ -492,6 +496,7 @@ class Session:
             return False
         self.current_user = uid
         self.generation += 1
+        privacy = self.privacy_epoch(uid) if self.privacy_epoch else None
         self.response_task = asyncio.create_task(
             self.answer(
                 uid,
@@ -502,6 +507,7 @@ class Session:
                 reply_override=reply,
                 audio_override=audio,
                 feature_kind=feature_kind,
+                privacy=privacy,
             )
         )
         return True
@@ -658,12 +664,18 @@ class Session:
         until = time.monotonic() if ended is None else ended
 
         def heard_with(line, tail):
-            # their audio overlaps that line as it played, or the `tail` seconds after it stopped; a line without its
-            # own times is judged by the last line's
-            if line not in self.said_at:
-                return self.state == State.BOT_SPEAKING or started <= self.spoke_until + tail
-            began, stopped = self.said_at[line]
-            return began <= until and (stopped is None or started <= stopped + tail)
+            # their audio overlaps any remembered playback of that line, or the `tail` seconds after it stopped;
+            # a line without its own times is judged by the last line's
+            intervals = self.said_intervals.get(line)
+            if not intervals:
+                if line in self.said_at:
+                    intervals = (self.said_at[line],)
+                else:
+                    return self.state == State.BOT_SPEAKING or started <= self.spoke_until + tail
+            return any(
+                began <= until and (stopped is None or started <= stopped + tail)
+                for began, stopped in intervals
+            )
 
         # An exact repeat counts while he speaks it or just after; someone saying his words five minutes later is
         # talking, not his loudspeaker echo.
@@ -679,9 +691,15 @@ class Session:
         return sum(block.size for block in matcher.get_matching_blocks()) >= 0.8 * len(heard)
 
     def remember_said(self, line, began, ended):
-        """A line of his own, kept a short while to recognize its echo, with when it played."""
+        """A line of his own, kept a short while to recognize its echo, with when each occurrence played."""
         self.recent_outputs.append(line)
+        times = self.said_intervals.get(line)
+        if times is None:
+            times = self.said_intervals[line] = deque(maxlen=self.recent_outputs.maxlen)
+        times.append((began, ended))
         self.said_at[line] = (began, ended)
+        for old in [key for key in self.said_intervals if key not in self.recent_outputs]:
+            del self.said_intervals[old]
         for old in [key for key in self.said_at if key not in self.recent_outputs]:
             del self.said_at[old]
 
@@ -1013,16 +1031,21 @@ class Session:
                     else:
                         await self.dispatch_response(uid, "", epoch, utterance.ended, plan)
                 continue
+            if self.on_spoken_leave and is_spoken_leave_command(text, self.name):
+                self.leave_requested = True
+                self.decision("spoken_leave_requested", uid)
+                self.leave_task = asyncio.create_task(self.on_spoken_leave(uid))
+                continue
+            if self.deletion_pending and await self.deletion_pending(uid):
+                self.decision("discarded_deletion_pending", uid)
+                if not self.busy() and not self.segmenter.speaking():
+                    self.state = State.LISTENING
+                continue
             # The finished line goes into the call transcript once, a joined continuation included.
             self.note_line(uid, text)
             if self.busy() and asks_to_go_on(text):
                 # "Keep going" while he is answering: he goes on, and it is no new question to answer after.
                 self.decision("asked_to_go_on", uid)
-                continue
-            if self.on_spoken_leave and is_spoken_leave_command(text, self.name):
-                self.leave_requested = True
-                self.decision("spoken_leave_requested", uid)
-                self.leave_task = asyncio.create_task(self.on_spoken_leave(uid))
                 continue
             plan = await self.feature_event("utterance_completed", uid, text)
             if (
@@ -1086,6 +1109,7 @@ class Session:
             self.decision("response_scheduled", uid)
             self.current_user = uid
             self.generation += 1
+            privacy = self.privacy_epoch(uid) if self.privacy_epoch else None
             self.response_task = asyncio.create_task(
                 self.answer(
                     uid,
@@ -1095,6 +1119,7 @@ class Session:
                     feature_context=plan.get("context", ""),
                     reply_override=plan.get("reply"),
                     feature_kind=plan.get("feature", ""),
+                    privacy=privacy,
                 )
             )
         finally:
@@ -1189,6 +1214,7 @@ class Session:
         reply_override=None,
         audio_override=None,
         feature_kind="",
+        privacy=None,
     ):
         from .personality import urgent
 
@@ -1196,7 +1222,8 @@ class Session:
         # Their data deletion epoch as this answer began, carried through its reply and its voicing: once a deletion
         # of their data starts, nothing made from what they said goes on to the reply generator or the voice
         # provider. The deletion's own voice step drops the answer only once the deletion gets there.
-        privacy = self.privacy_epoch(uid) if self.privacy_epoch else None
+        if privacy is None and self.privacy_epoch:
+            privacy = self.privacy_epoch(uid)
 
         def live():
             return self.current(generation, uid, epoch, privacy)
@@ -1354,7 +1381,7 @@ class Session:
                         (time.monotonic() - start) * 1000
                     )
                 said = re.sub(r"\W+", " ", part.lower()).strip()
-                before = self.said_at.get(said)
+                before = list(self.said_intervals.get(said, ()))
                 began = time.monotonic()
                 self.remember_said(said, began, None)  # before playback: his echo can arrive while he speaks
                 self.last_spoken = part
@@ -1372,14 +1399,22 @@ class Session:
                     played = False
                     with contextlib.suppress(ValueError):
                         self.recent_outputs.remove(said)
-                    if before is None:
+                    if not before:
+                        self.said_intervals.pop(said, None)
                         self.said_at.pop(said, None)
-                    else:
-                        self.said_at[said] = before
+                    elif self.active:
+                        if said not in self.recent_outputs:
+                            self.recent_outputs.appendleft(said)
+                        self.said_intervals[said] = deque(before, maxlen=self.recent_outputs.maxlen)
+                        self.said_at[said] = before[-1]
                     raise
                 finally:
                     if played:  # also when it was cut short
-                        self.said_at[said] = (began, time.monotonic())
+                        stopped = time.monotonic()
+                        times = self.said_intervals.get(said)
+                        if times:
+                            times[-1] = (began, stopped)
+                        self.said_at[said] = (began, stopped)
                 audio = None
                 self.spoke_until = time.monotonic()
                 if not delivered or not live():
@@ -1508,6 +1543,7 @@ class Session:
         self.events.clear()
         self.recent_outputs.clear()
         self.said_at.clear()
+        self.said_intervals.clear()
         self.state = State.IDLE
 
     def status(self):

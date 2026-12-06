@@ -270,6 +270,11 @@ class VoiceConversation:
         session.consent(member.id, True)
         return True
 
+    async def _deletion_pending(self, uid):
+        """Whether a privacy deletion for this person is running or left unfinished."""
+        privacy = self.privacy
+        return bool(privacy and (privacy.deleting(uid) or await privacy.is_pending(uid)))
+
     def queue_greeting(self, session, member):
         key = (member.guild.id, member.id)
         if key in self.greeting_tasks:
@@ -288,6 +293,8 @@ class VoiceConversation:
                 deadline = time.monotonic() + 20
                 while session.active and member.id in session.participants:
                     if not session.busy() and not _someone_speaking(session) and session.jobs.empty():
+                        if await self._deletion_pending(member.id):
+                            return
                         name = re.sub(r"[@#\x00-\x1f]", "", member.display_name)[:60].strip() or "you"
                         if self.name.lower() == "scaramouche":
                             lines = (
@@ -600,7 +607,8 @@ class VoiceConversation:
                     if privacy and privacy.write_epoch(uid) != epoch:
                         return None  # their deletion started meanwhile: nothing more is voiced for them
                     return await self.tts(
-                        text, user.get("mood", 0), user, voice_key=uid
+                        text, user.get("mood", 0), user, voice_key=uid,
+                        **({"still": lambda: privacy.write_epoch(uid) == epoch} if privacy else {}),
                     )
 
                 async def mood_of(uid):
@@ -619,7 +627,7 @@ class VoiceConversation:
                         await save_spoken(uid, text)
                         return
                     async with self.privacy.writes(uid) as may_write:
-                        if may_write:  # not while their deletion runs: what he just said to them is not saved
+                        if may_write and not await self.privacy.is_pending(uid):
                             await save_spoken(uid, text)
 
                 async def notify(category):
@@ -650,6 +658,7 @@ class VoiceConversation:
                     on_failed=lambda category: self.failed_leave(ctx.guild.id, session, category),
                     mood_of=mood_of,
                     privacy_epoch=lambda uid: self.privacy.write_epoch(uid) if self.privacy else 0,
+                    deletion_pending=self._deletion_pending,
                     name_of=lambda uid: getattr(ctx.guild.get_member(uid), "display_name", ""),
                     limits=Limits.from_env(),
                 )
