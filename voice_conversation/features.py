@@ -84,7 +84,7 @@ class VoiceFeatureRouter:
                 self.interruptions.pop(uid, None)
                 self.pending_interrupt.discard(uid)
 
-    async def handle_event(self, event):
+    async def handle_event(self, event, *, still=None):
         self.prune()
         uid = event.user_id
         if event.kind == "session_stopped":
@@ -102,8 +102,30 @@ class VoiceFeatureRouter:
             self.pending_interrupt.discard(uid)
             return {}
         if event.kind == "bot_interrupted":
-            if uid in self.session.participants:
+            if uid in self.session.participants and (still is None or still()):
                 self.pending_interrupt.add(uid)
+            return {}
+        if still is None and uid:
+            privacy = getattr(getattr(self.owner, "service", None), "privacy", None)
+            if privacy is not None:
+                epoch = privacy.write_epoch(uid)
+
+                def _still():
+                    return (
+                        not privacy.deleting(uid)
+                        and privacy.write_epoch(uid) == epoch
+                        and (event.kind == "user_left" or uid in self.session.participants)
+                    )
+
+                async with privacy.writes(uid, epoch) as may_write:
+                    if not may_write:
+                        return {}
+                    return await self._handle_guarded_event(event, still=_still)
+        return await self._handle_guarded_event(event, still=still)
+
+    async def _handle_guarded_event(self, event, *, still=None):
+        uid = event.user_id
+        if still is not None and not still():
             return {}
         if event.kind == "utterance_completed" and uid in self.session.participants:
             if urgent(event.text):
@@ -115,21 +137,34 @@ class VoiceFeatureRouter:
                     "force_reply": in_game,
                 }
             game = await self.owner.games.utterance(self.session, uid)
+            if still is not None and not still():
+                return {}
             if game:
                 return {"reply": game, "feature": "interrogate"}
         prefs = await self.owner.store.preferences(uid)
+        if still is not None and not still():
+            return {}
         if not prefs["vc_party_features_enabled"] or not self.owner.enabled(
             self.guild_id
         ):
             return {}
         if event.kind == "bot_spoken" and event.data and event.data.get("duo"):
-            await self.owner.store.duo_output(self.session.channel_id, uid, event.text)
+            await self.owner.store.duo_output(
+                self.session.channel_id,
+                uid,
+                event.text,
+                **({"still": still} if still is not None else {}),
+            )
             return {}
         if event.kind == "user_left":
             if event.data and event.data.get("addressing"):
-                await self.owner.store.remember(
-                    uid, self.guild_id, "left_during_speech"
-                )
+                if still is None or still():
+                    await self.owner.store.remember(
+                        uid,
+                        self.guild_id,
+                        "left_during_speech",
+                        **({"still": still} if still is not None else {}),
+                    )
             self.last.pop(uid, None)
             return {}
         if event.kind != "utterance_completed" or uid not in self.session.participants:
@@ -150,21 +185,38 @@ class VoiceFeatureRouter:
             kind = interruption_kind(text, count)
             context = interruption_context(self.owner.name, kind)
             if kind == "repeated_deliberate":
+                if still is not None and not still():
+                    return {}
                 await self.owner.store.remember(
-                    uid, self.guild_id, "repeated_interruptions"
+                    uid,
+                    self.guild_id,
+                    "repeated_interruptions",
+                    **({"still": still} if still is not None else {}),
                 )
+                if still is not None and not still():
+                    return {}
                 await self.owner.sound(
                     self.session,
                     self.guild_id,
                     uid,
                     "scoff" if self.owner.name == "scaramouche" else "sigh",
+                    **({"still": still} if still is not None else {}),
                 )
             elif kind == "playful" and count >= 3:
+                if still is not None and not still():
+                    return {}
                 await self.owner.store.remember(
-                    uid, self.guild_id, "playful_interruptions"
+                    uid,
+                    self.guild_id,
+                    "playful_interruptions",
+                    **({"still": still} if still is not None else {}),
                 )
             # Never write relationship deltas/grudges from audio events.
+        if still is not None and not still():
+            return {}
         memories = await self.owner.store.recall(uid, self.guild_id)
+        if still is not None and not still():
+            return {}
         if "left_during_speech" in memories:
             context += (
                 " A previous opted-in session ended when this user left during your speech. Their reason is unknown. "
@@ -182,10 +234,14 @@ class VoiceFeatureRouter:
             and self.mock_mode != "OFF"
             and safe_parody(text)
         ):
+            if (still is not None and not still()) or uid not in self.session.participants:
+                return {}
             self.last[uid] = (text, time.monotonic() + 30)
             chance = 0.02 if self.owner.name == "scaramouche" else 0.003
             if self.mock_mode == "PARTY" and random.random() < chance:
-                reply = await self.mock(uid)
+                reply = await self.mock(
+                    uid, **({"still": still} if still is not None else {})
+                )
                 if reply:
                     return {
                         "reply": reply,
@@ -196,8 +252,12 @@ class VoiceFeatureRouter:
             self.last.pop(uid, None)
         return {"context": context}
 
-    async def mock(self, uid):
+    async def mock(self, uid, *, still=None):
+        if still is not None and not still():
+            return ""
         prefs = await self.owner.store.preferences(uid)
+        if still is not None and not still():
+            return ""
         value = self.last.get(uid)
         if (
             self.mock_mode == "OFF"
@@ -226,6 +286,8 @@ class VoiceFeatureRouter:
                 ),
             ),
         ):
+            return ""
+        if still is not None and not still():
             return ""
         self.mock_count += 1
         self.last.pop(uid, None)
@@ -418,9 +480,10 @@ class AdvancedVC:
                 claimed["topic"],
             )
 
-    async def sound(self, session, gid, uid, kind):
+    async def sound(self, session, gid, uid, kind, *, still=None):
         if (
-            not self.enabled(gid, "soundboard")
+            (still is not None and not still())
+            or not self.enabled(gid, "soundboard")
             or gid not in self.sound_guilds
             or session.busy()
             or uid not in session.participants
@@ -428,6 +491,8 @@ class AdvancedVC:
         ):
             return False
         prefs = await self.store.preferences(uid)
+        if still is not None and not still():
+            return False
         if (
             not prefs["vc_party_features_enabled"]
             or not prefs["voice_reactions_enabled"]
@@ -442,7 +507,7 @@ class AdvancedVC:
                 return stream.read(512001)
 
         audio = await asyncio.to_thread(read)
-        if len(audio) > 512000:
+        if len(audio) > 512000 or (still is not None and not still()):
             return False
         return await session.submit(uid, "", audio=audio, feature_kind="soundboard")
 

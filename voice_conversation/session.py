@@ -384,6 +384,7 @@ class Session:
         name_of=None,
         privacy_epoch=None,
         deletion_pending=None,
+        privacy=None,
     ):
         self.channel_id, self.initiator, self.name = channel_id, initiator, name.lower()
         self.backend, self.stt, self.playback = backend, stt, playback
@@ -404,6 +405,9 @@ class Session:
         self.privacy_epoch = privacy_epoch
         # async uid -> whether a deletion for them is running or left unfinished (nothing new enters transcript/features)
         self.deletion_pending = deletion_pending
+        # Optional privacy deletion coordinator (or zero-arg callable returning it) for fencing feature writes.
+        self.privacy = privacy
+        self.privacy_check_failures = 0
         # What was said aloud in the call lately, by everyone in it and by him: (time, uid or None for him, text).
         # His replies only saw his one-on-one history with the speaker, so in a group call he lost track.
         self.call_log = deque(maxlen=14)
@@ -472,31 +476,70 @@ class Session:
             {"type": kind, "at": time.monotonic(), "speaker_id": uid}
         )
 
-    async def feature_event(self, kind, uid=0, text="", data=None):
+    def _privacy(self):
+        if callable(self.privacy):
+            return self.privacy()
+        if self.privacy is not None:
+            return self.privacy
+        return getattr(
+            getattr(getattr(self.feature_router, "owner", None), "service", None),
+            "privacy",
+            None,
+        )
+
+    async def feature_event(self, kind, uid=0, text="", data=None, *, privacy_epoch=None):
         if not self.feature_router:
             return {}
         from .personality import VoiceEvent
 
-        try:
-            return (
-                await self.feature_router.handle_event(
-                    VoiceEvent(kind, uid, text, data)
+        event = VoiceEvent(kind, uid, text, data)
+        privacy = self._privacy()
+        if privacy is not None and uid and kind in {"utterance_completed", "bot_spoken", "user_left"}:
+            epoch = privacy.write_epoch(uid) if privacy_epoch is None else privacy_epoch
+
+            def still():
+                return (
+                    not privacy.deleting(uid)
+                    and privacy.write_epoch(uid) == epoch
+                    and (kind == "user_left" or uid in self.participants)
                 )
-                or {}
-            )
+
+            try:
+                async with privacy.writes(uid, epoch) as may_write:
+                    if not may_write:
+                        return {}
+                    return (
+                        await self.feature_router.handle_event(event, still=still)
+                        or {}
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self.metrics["feature_errors"] += 1
+                return {}
+        try:
+            return await self.feature_router.handle_event(event) or {}
+        except asyncio.CancelledError:
+            raise
         except Exception:
             self.metrics["feature_errors"] += 1
             return {}
 
     async def submit(
-        self, uid, text, *, context="", reply=None, audio=None, feature_kind=""
+        self, uid, text, *, context="", reply=None, audio=None, feature_kind="", privacy=None
     ):
         """Structured feature output uses the SAME generation/playback lifecycle."""
-        if not self.active or uid not in self.participants or self.busy():
+        if (
+            not self.active
+            or uid not in self.participants
+            or self.busy()
+            or (privacy is not None and self.privacy_epoch and self.privacy_epoch(uid) != privacy)
+        ):
             return False
         self.current_user = uid
         self.generation += 1
-        privacy = self.privacy_epoch(uid) if self.privacy_epoch else None
+        if privacy is None and self.privacy_epoch:
+            privacy = self.privacy_epoch(uid)
         self.response_task = asyncio.create_task(
             self.answer(
                 uid,
@@ -1036,8 +1079,37 @@ class Session:
                 self.decision("spoken_leave_requested", uid)
                 self.leave_task = asyncio.create_task(self.on_spoken_leave(uid))
                 continue
-            if self.deletion_pending and await self.deletion_pending(uid):
-                self.decision("discarded_deletion_pending", uid)
+            privacy_before = self.privacy_epoch(uid) if self.privacy_epoch else None
+            if self.deletion_pending:
+                try:
+                    pending = bool(await self.deletion_pending(uid))
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    # Fail closed without killing the transcription worker; leave after repeated failures
+                    # so the session never sits connected and deaf.
+                    self.privacy_check_failures += 1
+                    self.decision("privacy_check_failed", uid)
+                    await self.failure("privacy_check_unavailable")
+                    if self.privacy_check_failures >= 3:
+                        self.leave_after_failure("privacy_check_unavailable")
+                    if not self.busy() and not self.segmenter.speaking():
+                        self.state = State.LISTENING
+                    continue
+                self.privacy_check_failures = 0
+                if pending:
+                    self.decision("discarded_deletion_pending", uid)
+                    if not self.busy() and not self.segmenter.speaking():
+                        self.state = State.LISTENING
+                    continue
+            if (
+                not self.active
+                or uid not in self.participants
+                or epoch != self.epochs[uid]
+                or (privacy_before is not None and self.privacy_epoch(uid) != privacy_before)
+            ):
+                self.metrics["dropped_stale_jobs"] += 1
+                self.decision("discarded_after_privacy_check", uid)
                 if not self.busy() and not self.segmenter.speaking():
                     self.state = State.LISTENING
                 continue
@@ -1047,7 +1119,23 @@ class Session:
                 # "Keep going" while he is answering: he goes on, and it is no new question to answer after.
                 self.decision("asked_to_go_on", uid)
                 continue
-            plan = await self.feature_event("utterance_completed", uid, text)
+            plan = await self.feature_event(
+                "utterance_completed",
+                uid,
+                text,
+                **({"privacy_epoch": privacy_before} if privacy_before is not None else {}),
+            )
+            if (
+                not self.active
+                or uid not in self.participants
+                or epoch != self.epochs[uid]
+                or (privacy_before is not None and self.privacy_epoch(uid) != privacy_before)
+            ):
+                self.metrics["dropped_stale_jobs"] += 1
+                self.decision("discarded_after_privacy_check", uid)
+                if not self.busy() and not self.segmenter.speaking():
+                    self.state = State.LISTENING
+                continue
             if (
                 is_backchannel(text)
                 and not plan.get("reply")
@@ -1074,12 +1162,26 @@ class Session:
                 self.metrics["deferred_responses"] += 1
                 self.pending_response_user = uid
                 self.pending_response_task = asyncio.create_task(
-                    self.dispatch_response(uid, text, epoch, utterance.ended, plan)
+                    self.dispatch_response(
+                        uid,
+                        text,
+                        epoch,
+                        utterance.ended,
+                        plan,
+                        **({"privacy": privacy_before} if privacy_before is not None else {}),
+                    )
                 )
             else:
-                await self.dispatch_response(uid, text, epoch, utterance.ended, plan)
+                await self.dispatch_response(
+                    uid,
+                    text,
+                    epoch,
+                    utterance.ended,
+                    plan,
+                    **({"privacy": privacy_before} if privacy_before is not None else {}),
+                )
 
-    async def dispatch_response(self, uid, text, epoch, ended, plan):
+    async def dispatch_response(self, uid, text, epoch, ended, plan, *, privacy=None):
         """Answer once he is free. ended: when they stopped speaking, after which the answer goes stale; None for
         a warning he owes, which never does."""
         try:
@@ -1095,6 +1197,7 @@ class Session:
                 not self.active
                 or uid not in self.participants
                 or epoch != self.epochs[uid]
+                or (privacy is not None and self.privacy_epoch and self.privacy_epoch(uid) != privacy)
                 or ended is not None and time.monotonic() - ended > self.limits.stale_seconds
             ):
                 self.decision("discarded_before_response", uid)
@@ -1109,7 +1212,8 @@ class Session:
             self.decision("response_scheduled", uid)
             self.current_user = uid
             self.generation += 1
-            privacy = self.privacy_epoch(uid) if self.privacy_epoch else None
+            if privacy is None and self.privacy_epoch:
+                privacy = self.privacy_epoch(uid)
             self.response_task = asyncio.create_task(
                 self.answer(
                     uid,
@@ -1200,7 +1304,13 @@ class Session:
         self.note_line(None, line)
         self.keep_attention(uid)
         await self.remember(uid, line)
-        await self.feature_event("bot_spoken", uid, line, {"duo": False})
+        await self.feature_event(
+            "bot_spoken",
+            uid,
+            line,
+            {"duo": False},
+            **({"privacy_epoch": privacy} if privacy is not None else {}),
+        )
         return True
 
     async def answer(
@@ -1293,6 +1403,9 @@ class Session:
                 or not await self.feature_router.permit(uid, feature_kind)
             ):
                 return
+            if not live():
+                self.metrics["dropped_stale_jobs"] += 1
+                return
             if audio_override is not None:
                 if live():
                     self.state = State.BOT_SPEAKING
@@ -1371,6 +1484,9 @@ class Session:
                     uid, feature_kind
                 ):
                     return
+                if not live():
+                    self.metrics["dropped_stale_jobs"] += 1
+                    return
                 if not audio:
                     raise RuntimeError("tts_unavailable")
                 if index + 1 < len(pieces):
@@ -1431,6 +1547,7 @@ class Session:
                     uid,
                     part,
                     {"duo": feature_context.startswith("STRUCTURED VOICE DUO:")},
+                    **({"privacy_epoch": privacy} if privacy is not None else {}),
                 )
         except asyncio.CancelledError:
             raise

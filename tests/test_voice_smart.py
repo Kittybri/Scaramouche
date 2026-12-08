@@ -768,6 +768,15 @@ def test_an_unclear_look_it_up_reaches_him_as_a_question_to_ask(runtime, monkeyp
     ("Look up the weather in Kyoto, and Pearl's mom is at the hospital", "the weather in Kyoto"),
     ("Look up the weather in Kyoto, so Pearl's mom gets medicine", "the weather in Kyoto"),
     ("Look up the weather in Kyoto and Pearl's sick", "the weather in Kyoto"),
+    # ASTRA's review of e99c567 (#9): unpunctuated "and"/"so" before a singular statement about someone
+    ("Look up pharmacies in Kyoto and Pearl is at the hospital.", "pharmacies in Kyoto"),
+    ("Look up pharmacies in Kyoto and Pearl's mom is at the hospital.", "pharmacies in Kyoto"),
+    ("Pharmacies in Kyoto and Pearl is at the hospital. Look it up.", "Pharmacies in Kyoto"),
+    ("Pharmacies in Kyoto and Pearl's mom is at the hospital. Look it up.", "Pharmacies in Kyoto"),
+    ("What's the weather in Kyoto and Pearl is at the hospital. Look it up.", "What's the weather in Kyoto"),
+    ("What's the weather in Kyoto and Pearl's mom is at the hospital. Look it up.", "What's the weather in Kyoto"),
+    ("Look up pharmacies in Kyoto so Pearl's mom gets medicine", "pharmacies in Kyoto"),
+    ("Look up the weather in Kyoto and Pearl lives there", "the weather in Kyoto"),
     # what still searches as before
     ("Kyoto weather tomorrow. Look it up.", "Kyoto weather tomorrow"),
     ("Where is the museum? Look it up.", "Where is the museum"),
@@ -778,6 +787,8 @@ def test_an_unclear_look_it_up_reaches_him_as_a_question_to_ask(runtime, monkeyp
     ("Look up how big Tokyo and Osaka are", "how big Tokyo and Osaka are"),
     ("Look up the weather in Kyoto and what's on in Osaka", "the weather in Kyoto and what's on in Osaka"),
     ("Look up the movie and what's in it", "the movie and what's in it"),
+    ("Look up the weather in Kyoto and what is on in Osaka", "the weather in Kyoto and what is on in Osaka"),
+    ("Look up the movie and where it was filmed", "the movie and where it was filmed"),
 ])
 def test_look_it_up_never_searches_a_remark_about_someone_else(runtime, monkeypatch, message, query):
     _, search = _enriched(runtime, monkeypatch, message, {"length": "long", "transcript": ""})

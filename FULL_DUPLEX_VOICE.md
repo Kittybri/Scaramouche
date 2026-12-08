@@ -72,7 +72,7 @@ and failure messages, but is not a prerequisite to connect.
 Starting a session automatically includes eligible humans who are already in the
 channel. Eligible humans who arrive later are included automatically and receive
 a bounded in-character greeting when the
-bot is free (skipped while a privacy deletion for that person is running or unfinished). A greeting waits up to 20 seconds for a free playback slot. Every
+bot is free (skipped while a privacy deletion for that person is running or unfinished, or if their deletion completed after the greeting was queued; `forget_call_lines` also cancels queued greetings for that person, and partner-arrival greetings apply the same epoch and pending checks for the participant they submit under). A greeting waits up to 20 seconds for a free playback slot. Every
 greeting says the human's display name; a return during the
 same bot session uses a distinct rejoin line (about half of arrivals get no greeting). A newcomer he greeted may
 answer for 30 seconds from when his greeting finished playing (a greeting that never played opens no such window,
@@ -192,12 +192,12 @@ weather in Kyoto? Look it up.", "What's the weather in Kyoto, she's at the hospi
 btw Pearl lives there. Look it up." look up only the weather). When that is not clear ("Look it up." on its own,
 only a remark just before it, or something they ruled out), nothing is searched and he asks what they want looked up
 instead of guessing. A query stops at a remark of their own or about someone else, an aside or a reason, also one
-joined on with "and" or "so" ("tomorrow's weather, my appointment is at noon", "the weather, and my appointment is at
+joined on with "and" or "so" with or without a comma ("tomorrow's weather, my appointment is at noon", "the weather, and my appointment is at
 noon", "the weather, Pearl lives in Kyoto", "the weather in Kyoto, and Pearl's sick", "the weather in Kyoto, and Pearl's
-mom is at the hospital", "the weather, by the way she's at the hospital", "tomorrow's weather
+mom is at the hospital", "pharmacies in Kyoto and Pearl is at the hospital", "pharmacies in Kyoto and Pearl's mom is at the hospital", "the weather, by the way she's at the hospital", "tomorrow's weather
 because I'm going out", "the weather so I know what to wear"), and at a refusal, also a polite one ("the weather,
-please don't include my address"), but not inside a number or a name ("3.5 miles", "Seattle, Washington") or at an
-"and" of the query ("flights to Kyoto and Osaka", "how big Tokyo and Osaka are"); his name is not part of it ("Look up the weather, Scara"). The
+please don't include my address"), but not inside a number or a name ("3.5 miles", "Seattle, Washington") or at a
+compound query or question ("flights to Kyoto and Osaka", "how big Tokyo and Osaka are", "the weather in Kyoto and what's on in Osaka", "the movie and what's in it"); his name is not part of it ("Look up the weather, Scara"). The
 subject of "look it up" is cut the same way, and his name alone is no subject ("Scara, my appointment is at noon. Look
 it up." asks what to look up). A search they call off is not made ("Look up the weather in Kyoto. Actually, don't
 search.", "Look up the weather in Kyoto. Please don't search.", "Look up the weather in Kyoto. Actually, please don't.",
@@ -244,16 +244,32 @@ separate from local deletion. Do not speak credentials to the bot: as in text ch
 feature; if it was said to him, he says so instead of answering (after his current reply, if he is busy, however
 long that reply runs and even when someone else asks him something meanwhile; that question is answered after the
 warning).
-Privacy deletion and `!forget` also remove that person's lines from any live call transcript, and drop speech of
+Privacy deletion and `!forget` also remove that person's lines from any live call transcript, cancel their queued
+arrival greetings, and drop speech of
 theirs still queued or being transcribed, and a warning he still owed them, so it cannot come back after the
-deletion. A reply that was already being made for them when their deletion started (a voice reply keeps being
+deletion. After the pending-deletion check (and after feature routing or `feature_router.permit`), the session
+rechecks that it is still active, the speaker is still enrolled, and neither their speaker epoch nor privacy write
+epoch changed before adding lines to the call transcript, invoking features, or playing audio. If the pending-deletion
+lookup hits a database error, the transcription worker fails closed (drops that utterance, records a bounded
+`privacy_check_failed` decision without speech content, and keeps listening); `asyncio.CancelledError` propagates, and
+three consecutive lookup failures hand over to `leave_after_failure("privacy_check_unavailable")` (resetting on
+success). Voice feature processing for an utterance runs inside `privacy.writes(uid, epoch)` with the utterance's
+privacy epoch (never held across speech synthesis or playback), and social-memory writes (`SocialStore.remember`,
+`duo_output`) and the Mockingbird `last` cache recheck the epoch right before writing. A reply that was already being
+made for them when their deletion started (a voice reply keeps being
 generated after the call cancels it) saves nothing of theirs afterwards: not their message, mood or milestones,
 and not what he says to them; this holds for text replies too (including phrase-cooldown records). Once their deletion
-has started, nothing more of what they said goes to the search provider, the reply generator (checked again after
-context loading, before every retry draft, and before every API-key rotation), post-response AI checks, or any voice
-provider (Fish or its Google text-to-speech fallback, including after a Fish failure or empty audio), also for an answer
-begun before it or one waiting for a provider still busy with an earlier job, and voicing a line (or reading their mood
-for it) only reads their profile, never makes it again. Deletions for one person run one at a time; a retry button
+has started, nothing more of what they said goes to any search provider (checked again before each fallback provider
+and before page fetches), the reply generator (checked again after
+context loading, before every retry draft, and before every API-key rotation), post-response AI checks (`qai`,
+`maybe_react`, and `_maybe_food_comment`, checked after awaits and inside the blocking worker), or any voice
+provider (Fish or its Google text-to-speech fallback, checked inside each blocking worker thread right before the
+external request, including after a Fish failure or empty audio), also for an answer
+begun before it or one waiting for a provider or worker thread still busy with an earlier job, and voicing a line (or reading their mood
+for it) only reads their profile, never makes it again. Voice-note delivery (`send_voice`) rechecks the privacy epoch
+immediately before uploading to Discord, distinguishes a withdrawn reply from an ordinary speech failure so it never
+falls back to text, and `!voice` carries the same privacy epoch through generation, upload, text fallback, and memory
+saves. Deletions for one person run one at a time; a retry button
 reruns only its own unfinished request (never creating a new job after the automatic rerun finished) and the automatic
 rerun never creates a new job either. The deletion waits up to 5 seconds for a save already under way, so that it is
 deleted with the rest. A save still under way after that: the deletion deletes everything there is, stays queued, and

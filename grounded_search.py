@@ -507,11 +507,16 @@ async def search_with_fallback(
     providers: list[SearchProvider] | None = None,
     limit: int = MAX_SEARCH_RESULTS,
     config: Mapping[str, Any] | None = None,
+    still: Callable[[], bool] | None = None,
 ) -> tuple[list[SearchResult], str, list[str]]:
+    if still is not None and not still():
+        return [], "none", []
     errors: list[str] = []
     provider_list = providers or build_search_providers(config)
     cache = _CURRENT_SEARCH_CACHE if current_information_requested(query) else _SEARCH_CACHE
     for provider in provider_list:
+        if still is not None and not still():
+            return [], "none", errors
         key = _search_cache_key(provider.name, query)
         cached = cache.get(key)
         if cached is not None:
@@ -528,6 +533,8 @@ async def search_with_fallback(
             errors.append(f"{provider.name}:unexpected")
             _log_failure(provider.name, "search", exc)
             continue
+        if still is not None and not still():
+            return [], "none", errors
         if results:
             normalized = normalize_results(results, limit=limit)
             if normalized:
@@ -975,15 +982,25 @@ async def build_grounding_bundle(
     resolver: Callable[[str], Awaitable[list[str]]] = _default_host_resolver,
     max_results: int = MAX_SEARCH_RESULTS,
     max_pages: int = MAX_PAGES_FETCHED,
+    still: Callable[[], bool] | None = None,
 ) -> GroundingBundle:
     text, current = _clean_text(query, 600), current_information_requested(query)
-    if not text:
-        return GroundingBundle(query="", current_info_requested=current)
+    if not text or (still is not None and not still()):
+        return GroundingBundle(query=text, current_info_requested=current)
     results, provider_name, errors = await search_with_fallback(
         text, providers=providers, limit=max_results, config=config,
+        **({"still": still} if still is not None else {}),
     )
+    if still is not None and not still():
+        return GroundingBundle(
+            query=text, current_info_requested=current, errors=tuple(errors),
+        )
     safe_results, security_errors = await _filter_safe_results(results, resolver=resolver)
     errors.extend(security_errors)
+    if still is not None and not still():
+        return GroundingBundle(
+            query=text, current_info_requested=current, errors=tuple(errors),
+        )
     if not safe_results:
         factual, sources, confidence, stale = build_grounding_text(text, [], current=current)
         return GroundingBundle(
@@ -1016,6 +1033,8 @@ async def build_grounding_bundle(
         result = by_url[candidate.url]
         try:
             async with semaphore:
+                if still is not None and not still():
+                    return None
                 page = (
                     await fetcher(result) if fetcher
                     else await fetch_public_page(

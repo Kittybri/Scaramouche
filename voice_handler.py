@@ -36,6 +36,8 @@ def _fish_post(payload: bytes, headers: dict, *, still=None) -> httpx.Response |
         client = getattr(_local, "client", None)
         if client is None:
             client = _local.client = httpx.Client(timeout=60, limits=httpx.Limits(keepalive_expiry=30))
+        if still is not None and not still():
+            return None
         try:
             return client.post(FISH_API_URL, content=payload, headers=headers)
         except _RECONNECT_ERRORS:
@@ -88,27 +90,37 @@ async def generate_tts_fish_audio(
         return None
     loop = asyncio.get_event_loop()
     if still is not None:
-        return await loop.run_in_executor(
+        audio = await loop.run_in_executor(
             None, lambda: _fish_tts_blocking(text, api_key, chunk_length, still=still),
         )
+        return audio if still() else None
     return await loop.run_in_executor(None, _fish_tts_blocking, text, api_key, chunk_length)
 
 
 GTTS_REQUEST_TIMEOUT_S = 15
 
 
-def _gtts_blocking(text: str) -> bytes:
+def _gtts_blocking(text: str, *, still=None) -> bytes | None:
+    if still is not None and not still():
+        return None
     from gtts import gTTS
+    if still is not None and not still():
+        return None
     buf = io.BytesIO()
     gTTS(text=text[:800], lang="en", slow=False, timeout=GTTS_REQUEST_TIMEOUT_S).write_to_fp(buf)
     return buf.getvalue()
 
 
-async def generate_tts_gtts(text: str) -> bytes | None:
+async def generate_tts_gtts(text: str, *, still=None) -> bytes | None:
+    if still is not None and not still():
+        return None
     # gTTS makes its web requests synchronously and with no timeout by default: called directly here it froze the
     # whole bot (every message and the Discord heartbeat) for as long as Google took, so it runs in a worker thread
     try:
         loop = asyncio.get_event_loop()
+        if still is not None:
+            audio = await loop.run_in_executor(None, lambda: _gtts_blocking(text, still=still))
+            return audio if still() else None
         return await loop.run_in_executor(None, _gtts_blocking, text)
     except Exception as e:
         log.warning("gTTS generation failed", extra={"error_category": type(e).__name__})
@@ -126,7 +138,7 @@ async def get_audio(text: str, fish_audio_key: str, *, still=None) -> bytes | No
             return audio
     if still is not None and not still():
         return None
-    return await generate_tts_gtts(text)
+    return await generate_tts_gtts(text, **({"still": still} if still is not None else {}))
 
 
 # How he says it, per voice style: a Fish S2 cue (plain words in square brackets before a sentence, lasting to the
@@ -176,7 +188,7 @@ async def get_audio_mooded(
     if still is not None and not still():
         return None
     if not fish_audio_key:
-        return await generate_tts_gtts(text)
+        return await generate_tts_gtts(text, **({"still": still} if still is not None else {}))
     # Fish's chunk_length is a generation/buffering control, not speech speed.
     chunk = 220
     styled_text = _style_tts_text(text, style)
@@ -191,13 +203,13 @@ async def get_audio_mooded(
 
     try:
         audio = await asyncio.get_event_loop().run_in_executor(None, _blocking)
-        if audio:
-            return audio
         if still is not None and not still():
             return None
-        return await generate_tts_gtts(text)
+        if audio:
+            return audio
+        return await generate_tts_gtts(text, **({"still": still} if still is not None else {}))
     except Exception as e:
         log.warning("mooded voice generation failed", extra={"error_category": type(e).__name__})
         if still is not None and not still():
             return None
-        return await generate_tts_gtts(text)
+        return await generate_tts_gtts(text, **({"still": still} if still is not None else {}))

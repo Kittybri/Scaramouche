@@ -116,11 +116,17 @@ class SocialStore:
             await db.commit()
         return True
 
-    async def remember(self, uid, gid, kind):
+    async def remember(self, uid, gid, kind, *, still=None):
         if kind not in SOCIAL_KINDS:
             raise ValueError("Not an allowed compact social event")
+        if still is not None and not still():
+            return False
         await self.init()
+        if still is not None and not still():
+            return False
         async with aiosqlite.connect(self.mem.shared_db_path, timeout=15) as db:
+            if still is not None and not still():
+                return False
             await db.execute(
                 "INSERT OR REPLACE INTO vc_social VALUES (?,?,?,?,?)",
                 (self.name, uid, gid, kind, time.time()),
@@ -129,6 +135,7 @@ class SocialStore:
                 "DELETE FROM vc_social WHERE ts<?", (time.time() - 30 * 86400,)
             )
             await db.commit()
+        return True
 
     async def recall(self, uid, gid):
         await self.init()
@@ -244,9 +251,13 @@ class SocialStore:
             )
             await db.commit()
 
-    async def duo_output(self, channel, uid, text=None, partner=None):
+    async def duo_output(self, channel, uid, text=None, partner=None, *, still=None):
+        if text is not None and still is not None and not still():
+            return ""
         async with aiosqlite.connect(self.mem.shared_db_path, timeout=15) as db:
             if text is not None:
+                if still is not None and not still():
+                    return ""
                 await db.execute(
                     "INSERT OR REPLACE INTO vc_duo_output VALUES (?,?,?,?,?)",
                     (self.name, channel, uid, text[:600], time.time()),

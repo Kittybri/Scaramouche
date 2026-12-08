@@ -479,6 +479,16 @@ def _still_theirs(request) -> bool:
     return check is None or bool(check())
 
 
+def _still_for_interaction(user_id, interaction):
+    epoch = getattr(interaction, "privacy_epoch", None)
+    if epoch is None:
+        return None
+    return lambda: (
+        not PRIVACY_DELETION.deleting(user_id)
+        and PRIVACY_DELETION.write_epoch(user_id) == epoch
+    )
+
+
 class RotatingGroq:
     """Groq client that rotates API keys on rate limit errors."""
     def __init__(self):
@@ -1496,14 +1506,23 @@ async def _web_search_groq(query: str) -> str:
     return ""
 
 
-async def _grounded_search_bundle(query: str) -> GroundingBundle:
+async def _grounded_search_bundle(query: str, *, still=None) -> GroundingBundle:
+    if still is not None and not still():
+        raise ReplyWithdrawn()
     try:
-        return await build_grounding_bundle(
-            query, config=INTEGRATION_CONFIG.section("search"),
+        bundle = await build_grounding_bundle(
+            query,
+            config=INTEGRATION_CONFIG.section("search"),
+            **({"still": still} if still is not None else {}),
         )
-    except asyncio.CancelledError:
+        if still is not None and not still():
+            raise ReplyWithdrawn()
+        return bundle
+    except (asyncio.CancelledError, ReplyWithdrawn):
         raise
     except Exception as e:
+        if still is not None and not still():
+            raise ReplyWithdrawn()
         log_error("grounded_search_bundle", e)
         return GroundingBundle(
             query=query[:600],
@@ -2009,6 +2028,18 @@ _STATEMENT = (
     r"|lost|feels|felt)\b"
     r"|" + _POSSESSIVE_STATE + r")"
 )
+# After an unpunctuated "and"/"so", cut before a new singular statement about someone (1-2 subject words,
+# possibly possessive like "Pearl's mom", with a singular/past verb), while keeping compound questions and
+# plural compound subjects whole ("how big Tokyo and Osaka are", "the weather in Kyoto and what is on in Osaka").
+_SINGULAR_STATEMENT = (
+    r"(?:(?:(?!(?:that|what|who|where|when|how|why|which|whether|if)(?:'s)?\b)[\w'-]+\s+){1,2}"
+    r"(?:is|was|has|had|isn't|wasn't|hasn't|hadn't"
+    r"|lives|lived|works|worked|studies|studied|moves|moved|goes|went|flies|flew|lands|landed|arrives"
+    r"|arrived|leaves|left|says|said|thinks|thought|wants|wanted|needs|needed|likes|liked|loves|loved|hates|hated|gets|got"
+    r"|comes|came|stays|stayed|visits|visited|knows|knew|tells|told|calls|called|texts|texted|meets|met|wins|won|loses"
+    r"|lost|feels|felt)\b"
+    r"|" + _POSSESSIVE_STATE + r")"
+)
 # Calling a search off: "Actually, don't search.", "Never mind", "No, don't.", "Forget it", "Scratch that"; not ruling
 # something out ("Don't search my address") or "never mind the rain"
 _SEARCH_CALLED_OFF = re.compile(
@@ -2035,7 +2066,7 @@ _QUERY_STOP = re.compile(
     r"|,\s*(?:(?:and|so)\s+)?(?=(?:my|i|i'm|i'll|i've|i'd|we|we're|our|it's|that's|there's|he|she|they|his|her|their"
     r"|also|btw|by\s+the\s+way|fyi|anyway)\b)"
     r"|,\s*(?:(?:and|so)\s+)?(?=" + _STATEMENT + r")"
-    r"|\s+(?:and|so)\s+(?=(?:my|i|i'm|i'll|i've|i'd|we|we're|we've|our|he|she|they)\b|" + _POSSESSIVE_STATE + r")"
+    r"|\s+(?:and|so)\s+(?=(?:my|i|i'm|i'll|i've|i'd|we|we're|we've|our|he|she|they)\b|" + _SINGULAR_STATEMENT + r")"
     # their reason is not part of it: "tomorrow's weather, because my appointment is at noon", "..., since I'm out"
     r"|,\s*(?=(?:since|as|cause|cuz|coz)\b)"
     r"|\s+(?=(?:since|as|cause|cuz|coz)\s+(?:my|i|i'm|i'll|i've|we|we're|our|it's|there's)\b)",
@@ -2176,7 +2207,14 @@ async def _search_for(request):
     """Run grounded web search only while the reply's privacy epoch is still current."""
     if not _still_theirs(request):
         raise ReplyWithdrawn()
-    return await _grounded_search_bundle(_search_query(request))
+    still = getattr(request, "privacy_current", None)
+    bundle = await _grounded_search_bundle(
+        _search_query(request),
+        **({"still": still} if still is not None else {}),
+    )
+    if not _still_theirs(request):
+        raise ReplyWithdrawn()
+    return bundle
 
 
 async def _channel_context_for(request) -> str:
@@ -2551,40 +2589,67 @@ async def _record_delivered_reply(user_id, reply, privacy_epoch=None):
             await _record_generated_reply_state(user_id, reply)
 
 
-def _qai_blocking(prompt, max_tokens=200):
+def _qai_blocking(prompt, max_tokens=200, *, still=None):
+    if still is not None and not still():
+        raise ReplyWithdrawn()
     try:
         resp = ai.call_with_retry(
             model=GROQ_MODEL, max_completion_tokens=max_tokens,
             messages=[{"role":"system","content":_BASE + "\n\n" + IMPLEMENTATION_AWARENESS},
                       {"role":"user","content":prompt}],
-            temperature=0.85)
+            temperature=0.85,
+            **({"still": still} if still is not None else {}),
+        )
         environment_monitor.record_provider_success()
         return resp.choices[0].message.content.strip() or "Hmph."
+    except ReplyWithdrawn:
+        raise
     except Exception as e:
         environment_monitor.record_provider_failure()
         log_error("qai", e); return "Hmph."
 
-async def qai(prompt, max_tokens=200):
+async def qai(prompt, max_tokens=200, *, still=None):
+    if still is not None and not still():
+        return ""
     try:
         recent_replies = await _recent_reply_samples()
+        if still is not None and not still():
+            return ""
         repeat_guard = build_prompt_guard(BOT_NAME, recent_replies)
         loop = asyncio.get_event_loop()
         guarded_prompt = ((repeat_guard + "\n\n") if repeat_guard else "") + prompt
         reply = ""
         for attempt in range(CONFIG.response_attempts):
+            if still is not None and not still():
+                return ""
             active_prompt = guarded_prompt
             if attempt:
                 active_prompt += "\n\nRETRY: Change the opening phrase and overall sentence structure."
-            reply = await loop.run_in_executor(None, _qai_blocking, active_prompt, max_tokens)
+            if still is not None:
+                reply = await loop.run_in_executor(
+                    None, lambda p=active_prompt: _qai_blocking(p, max_tokens, still=still),
+                )
+            else:
+                reply = await loop.run_in_executor(None, _qai_blocking, active_prompt, max_tokens)
+            if still is not None and not still():
+                return ""
             reply = diversify_reply(BOT_NAME, strip_narration(reply), recent_replies)
             reply = await _apply_phrase_policy(reply, recent_replies)
+            if still is not None and not still():
+                return ""
             if reply and not looks_repetitive(reply, recent_replies):
                 break
+        if still is not None and not still():
+            return ""
         if not reply:
             reply = fallback_reply(BOT_NAME, recent_replies)
         remember_output(BOT_NAME, reply)
         return reply
+    except ReplyWithdrawn:
+        return ""
     except Exception as e:
+        if still is not None and not still():
+            return ""
         log_error("qai/async", e)
         return fallback_reply(BOT_NAME, get_runtime_recent(BOT_NAME, limit=20))
 
@@ -2640,9 +2705,9 @@ async def send_voice(
     channel, text, ref=None, mood=0, guild=None, user: dict | None = None,
     *, delivery_intent: str = "", user_id: int | None = None, still=None,
 ):
+    if still is not None and not still():
+        raise ReplyWithdrawn()
     try:
-        if still is not None and not still():
-            return False
         if user and not user.get("voice_enabled", True):
             return False
         safe_text = tts_safe(text, guild)
@@ -2657,6 +2722,8 @@ async def send_voice(
             voice_key=int(user_id or getattr(channel, "id", 0) or 0),
             **({"still": still} if still is not None else {}),
         )
+        if still is not None and not still():
+            raise ReplyWithdrawn()
         if not audio:
             logger.warning("voice provider returned no audio")
             return False
@@ -2667,12 +2734,22 @@ async def send_voice(
         await channel.send(**kwargs)
         logger.debug("voice message sent")
         return True
+    except ReplyWithdrawn:
+        raise
     except Exception as e:
+        if still is not None and not still():
+            raise ReplyWithdrawn()
         log_error("send_voice", e); return False
 
 # ── Misc helpers ──────────────────────────────────────────────────────────────
-async def maybe_react(message, romance=False, interaction=None):
+async def maybe_react(message, romance=False, interaction=None, *, still=None):
+    if still is None and interaction is not None:
+        author_id = getattr(getattr(message, "author", None), "id", None)
+        if author_id is not None:
+            still = _still_for_interaction(author_id, interaction)
     try:
+        if still is not None and not still():
+            return
         if random.random() > .18: return
         pool = SCARA_EMOJIS + (ROMANCE_EMOJIS if romance else [])
         pool_str = " ".join(pool)
@@ -2687,7 +2764,11 @@ async def maybe_react(message, romance=False, interaction=None):
             f"Available: {pool_str}\n"
             f"Reply with ONLY the single emoji. Nothing else."
         )
-        chosen = await qai(prompt, 10)
+        chosen = await qai(prompt, 10, **({"still": still} if still is not None else {}))
+        if still is not None and not still():
+            return
+        if not chosen and still is not None:
+            return
         chosen = chosen.strip()
 
         # Validate it's actually in our pool, fallback to random if not
@@ -2703,16 +2784,23 @@ async def maybe_react(message, romance=False, interaction=None):
 
         # 15% chance to add a second emoji if romance
         if romance and random.random() < .15:
+            if still is not None and not still():
+                return
             second = await qai(
                 f"Pick a SECOND different emoji for this romantic reaction to: '{content}'\n"
                 f"Available: {pool_str}\n"
                 f"Reply with ONLY the single emoji.",
-                10
+                10,
+                **({"still": still} if still is not None else {}),
             )
+            if still is not None and not still():
+                return
             second = second.strip()
             if second in pool and second != chosen:
                 try:
                     await asyncio.sleep(.3)
+                    if still is not None and not still():
+                        return
                     await message.add_reaction(second)
                 except asyncio.CancelledError:
                     raise
@@ -2724,6 +2812,8 @@ async def maybe_react(message, romance=False, interaction=None):
     except asyncio.CancelledError:
         raise
     except Exception as exc:
+        if still is not None and not still():
+            return
         _pipeline_error("reaction_generation", exc, message, interaction, subsystem="delivery")
         # Fallback to random if AI call fails
         try:
@@ -4606,6 +4696,9 @@ async def _maybe_food_comment(message, interaction, prepared):
             or random.random() >= .10):
         return False
     channel_id = prepared.channel_id
+    still = _still_for_interaction(prepared.user_id, interaction)
+    if still is not None and not still():
+        return False
     if channel_id in _FOOD_COMMENT_DECIDING:
         return False
     _FOOD_COMMENT_DECIDING.add(channel_id)
@@ -4620,19 +4713,30 @@ async def _maybe_food_comment(message, interaction, prepared):
         # The channel's turn is checked before asking the model and used up only once a comment is actually sent.
         if await mem.phrase_cooldown_remaining(scope, "food_comment", FOOD_COMMENT_COOLDOWN_S):
             return False
-        result = await asyncio.to_thread(_qai_blocking, prompt, 90)
+        if still is not None and not still():
+            return False
+        if still is not None:
+            result = await asyncio.to_thread(_qai_blocking, prompt, 90, still=still)
+        else:
+            result = await asyncio.to_thread(_qai_blocking, prompt, 90)
+        if still is not None and not still():
+            return False
         prefix, _, text = result.partition(":")
         if prefix.strip().upper() != "COMMENT":
             return False
         line = strip_narration(text.strip(), keep_if_empty=False)
         if not line or not interaction.select("food"):
             return False
+        if still is not None and not still():
+            return False
         await message.channel.send(line, allowed_mentions=discord.AllowedMentions.none())
         remember_output(BOT_NAME, line, user_id=prepared.user_id, channel_id=prepared.channel_id)
         await mem.consume_phrase(scope, "food_comment", FOOD_COMMENT_COOLDOWN_S)
         return True
-    except asyncio.CancelledError:
-        raise
+    except (asyncio.CancelledError, ReplyWithdrawn) as exc:
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        return False
     except Exception as exc:
         _pipeline_error("food_comment", exc, message, interaction)
         return interaction.outcome != Outcome.CONTINUE
@@ -4871,17 +4975,17 @@ async def _apply_post_response_effects(message, interaction, prepared):
     """Optional state changes: failures are visible but never block delivery."""
     user = prepared.user
     epoch = getattr(interaction, "privacy_epoch", None)
+    still = _still_for_interaction(prepared.user_id, interaction)
 
     def still_current():
-        return epoch is None or (
-            not PRIVACY_DELETION.deleting(prepared.user_id)
-            and PRIVACY_DELETION.write_epoch(prepared.user_id) == epoch
-        )
+        return still is None or still()
 
     def still_theirs():
         # asked right before each save, after the classifier has answered: an inside joke classified while their
         # data was being deleted used to come back in both databases
         return PRIVACY_DELETION.writes(prepared.user_id, epoch)
+
+    qai_kwargs = {"still": still} if still is not None else {}
 
     try:
         if (user.get("affection", 0) >= 50 and not user.get("affection_nick")
@@ -4891,8 +4995,10 @@ async def _apply_post_response_effects(message, interaction, prepared):
             nickname = await qai(
                 f"You've started calling {message.author.display_name} by a nickname. "
                 "Not nice but specific — reveals you've been paying attention. 1-4 words. "
-                "Just the nickname.", 20,
+                "Just the nickname.", 20, **qai_kwargs,
             )
+            if not still_current():
+                return
             if nickname and len(nickname) < 30:
                 async with still_theirs() as may_write:
                     if may_write:
@@ -4902,8 +5008,10 @@ async def _apply_post_response_effects(message, interaction, prepared):
                 return
             nickname = await qai(
                 f"You have a grudge against {message.author.display_name}. ONE degrading "
-                "nickname. 1-3 words.", 20,
+                "nickname. 1-3 words.", 20, **qai_kwargs,
             )
+            if not still_current():
+                return
             if nickname and len(nickname) < 30:
                 async with still_theirs() as may_write:
                     if may_write:
@@ -4913,9 +5021,11 @@ async def _apply_post_response_effects(message, interaction, prepared):
                 return
             check = await qai(
                 f"Is this quotable as a running inside joke? '{prepared.content[:100]}' "
-                "YES or NO only.", 10,
+                "YES or NO only.", 10, **qai_kwargs,
             )
-            if "YES" in check.upper():
+            if not still_current():
+                return
+            if check and "YES" in check.upper():
                 async with still_theirs() as may_write:
                     if may_write:
                         await mem.add_inside_joke(prepared.user_id, prepared.content[:100])
@@ -4969,8 +5079,7 @@ async def _run_home_roommate_side_effect(
 
 async def _deliver_normal_reply(message, interaction, prepared, reply):
     mood = prepared.user.get("mood", 0)
-    epoch = getattr(interaction, "privacy_epoch", None)
-    still = (lambda: PRIVACY_DELETION.write_epoch(prepared.user_id) == epoch) if epoch is not None else None
+    still = _still_for_interaction(prepared.user_id, interaction)
     reference = prepared.reference_message
     reply_to_self_audio = bool(
         getattr(getattr(reference, "author", None), "id", 0) == getattr(bot.user, "id", 0)
@@ -4999,14 +5108,17 @@ async def _deliver_normal_reply(message, interaction, prepared, reply):
         elif asked_for_voice:
             logger.info("voice requested but provider is not configured")
         if voice_probability > 0 and random.random() < voice_probability:
-            sent = await send_voice(
-                message.channel, reply, ref=message, mood=mood,
-                guild=message.guild, user=prepared.user, user_id=prepared.user_id,
-                delivery_intent=(
-                    "protective concern" if interaction.safety.protective else ""
-                ),
-                **({"still": still} if still is not None else {}),
-            )
+            try:
+                sent = await send_voice(
+                    message.channel, reply, ref=message, mood=mood,
+                    guild=message.guild, user=prepared.user, user_id=prepared.user_id,
+                    delivery_intent=(
+                        "protective concern" if interaction.safety.protective else ""
+                    ),
+                    **({"still": still} if still is not None else {}),
+                )
+            except ReplyWithdrawn:
+                return False
             if sent:
                 await _record_assistant_delivery(
                     message, interaction, prepared, f"[voice message] {reply}",
@@ -5016,19 +5128,27 @@ async def _deliver_normal_reply(message, interaction, prepared, reply):
                     message, interaction, user_id=prepared.user_id,
                     user=prepared.user, is_dm=prepared.is_dm, reply=reply,
                 )
-                await maybe_react(message, prepared.romance, interaction)
+                await maybe_react(
+                    message, prepared.romance, interaction,
+                    **({"still": still} if still is not None else {}),
+                )
                 return True
+            if still is not None and not still():
+                return False
             if asked_for_voice:
                 logger.info("voice send failed; using text fallback")
 
     if (prepared.user.get("affection", 0) >= 85 and random.random() < .04
             and FISH_AUDIO_API_KEY):
-        await send_voice(
-            message.channel, random.choice(["...", "Tch.", "Hmph."]),
-            mood=mood, guild=message.guild, user=prepared.user,
-            user_id=prepared.user_id,
-            **({"still": still} if still is not None else {}),
-        )
+        try:
+            await send_voice(
+                message.channel, random.choice(["...", "Tch.", "Hmph."]),
+                mood=mood, guild=message.guild, user=prepared.user,
+                user_id=prepared.user_id,
+                **({"still": still} if still is not None else {}),
+            )
+        except ReplyWithdrawn:
+            return False
     # Strip first, then turn @Name into real mentions (the other order deleted every mention it had just made).
     original_reply = resolve_mentions(strip_narration(reply), message.guild if message.guild else None)
     display_reply = original_reply
@@ -5071,7 +5191,10 @@ async def _deliver_normal_reply(message, interaction, prepared, reply):
         user=prepared.user, is_dm=prepared.is_dm, reply=reply,
     )
     await troll.after_reply(message, sent_message)
-    await maybe_react(message, prepared.romance, interaction)
+    await maybe_react(
+        message, prepared.romance, interaction,
+        **({"still": still} if still is not None else {}),
+    )
     return True
 
 
@@ -5322,6 +5445,14 @@ async def voice_cmd(ctx,*,msg:str=None):
         if await VOICE_CONVERSATION.command(ctx, msg):
             return
         normalized = (msg or "").strip().lower()
+        current_interaction = CURRENT.get()
+        epoch = getattr(current_interaction, "privacy_epoch", None)
+        if epoch is None:
+            epoch = PRIVACY_DELETION.write_epoch(ctx.author.id)
+        still = lambda: (
+            not PRIVACY_DELETION.deleting(ctx.author.id)
+            and PRIVACY_DELETION.write_epoch(ctx.author.id) == epoch
+        )
         user=await _setup(ctx); mood_val=user.get("mood",0) if user else 0
         if normalized in {"on", "off", "status"}:
             if normalized == "status":
@@ -5332,14 +5463,35 @@ async def voice_cmd(ctx,*,msg:str=None):
                 await safe_reply(ctx, f"Fine. Voice notes are `{_pref_label(enabled)}` now.")
             return
         if not msg: msg="You summoned me without saying a word. How impressively useless."
+        if not still():
+            return
         async with ctx.typing():
-            text_reply=await get_response(ctx.author.id,ctx.channel.id,msg,user,ctx.author.display_name,ctx.author.mention)
-            sent=await send_voice(ctx.channel,text_reply,mood=mood_val,guild=ctx.guild,user=user)
+            text_reply = await get_response(
+                ctx.author.id, ctx.channel.id, msg, user,
+                ctx.author.display_name, ctx.author.mention,
+                privacy_epoch=epoch,
+            )
+            if not still() or not text_reply:
+                return
+            sent = await send_voice(
+                ctx.channel, text_reply, mood=mood_val, guild=ctx.guild,
+                user=user, user_id=ctx.author.id, still=still,
+            )
+        if not still():
+            return
         if sent:
-            await mem.add_message(ctx.author.id, ctx.channel.id, "assistant", f"[voice message] {text_reply}")
+            async with PRIVACY_DELETION.writes(ctx.author.id, epoch) as may_write:
+                if may_write:
+                    await mem.add_message(ctx.author.id, ctx.channel.id, "assistant", f"[voice message] {text_reply}")
         else:
-            await safe_reply(ctx,text_reply)
-            await mem.add_message(ctx.author.id, ctx.channel.id, "assistant", text_reply)
+            if not still():
+                return
+            await safe_reply(ctx, text_reply)
+            async with PRIVACY_DELETION.writes(ctx.author.id, epoch) as may_write:
+                if may_write:
+                    await mem.add_message(ctx.author.id, ctx.channel.id, "assistant", text_reply)
+    except ReplyWithdrawn:
+        return
     except Exception as e: log_error("voice_cmd",e); await safe_reply(ctx,"Hmph.")
 
 

@@ -208,6 +208,15 @@ class VoiceConversation:
 
     async def forget_call_lines(self, uid):
         """Privacy deletion and !forget: what they said aloud leaves every live call transcript."""
+        tasks = [
+            self.greeting_tasks.pop(key)
+            for key in list(self.greeting_tasks)
+            if key[1] == uid
+        ]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         for session in list(self.sessions.values()):
             # also speech of theirs still queued or being transcribed, so it cannot come back after the deletion
             forget = getattr(session, "forget_speaker", None) or getattr(session, "forget_lines", None)
@@ -218,6 +227,12 @@ class VoiceConversation:
         key = (member.guild.id, member.id)
         if key in self.greeting_tasks:
             return
+        privacy = self.privacy
+        epochs = (
+            {u: privacy.write_epoch(u) for u in list(session.participants)}
+            if privacy
+            else None
+        )
 
         async def greet():
             try:
@@ -229,12 +244,35 @@ class VoiceConversation:
                         uid = session.initiator if session.initiator in session.participants else next(iter(session.participants), None)
                         if uid is None:
                             return
+                        uid_epoch = None
+                        if privacy:
+                            uid_epoch = epochs.get(uid)
+                            if uid_epoch is None:
+                                uid_epoch = privacy.write_epoch(uid)
+                            elif privacy.write_epoch(uid) != uid_epoch:
+                                return
+                        if await self._deletion_pending(uid):
+                            return
+                        if (
+                            not session.active
+                            or self.sessions.get(member.guild.id) is not session
+                            or getattr(getattr(member.voice, "channel", None), "id", None) != session.channel_id
+                            or uid not in session.participants
+                            or session.busy()
+                            or (privacy and privacy.write_epoch(uid) != uid_epoch)
+                        ):
+                            return
                         lines = (
                             ("Wanderer just joined. There goes the peace.", "Oh, Wanderer is here. How unfortunate for everyone.")
                             if self.name.lower() == "scaramouche"
                             else ("Scaramouche just joined. Try not to encourage him.", "Scaramouche is here. I noticed.")
                         )
-                        await session.submit(uid, "", reply=random.choice(lines))
+                        await session.submit(
+                            uid,
+                            "",
+                            reply=random.choice(lines),
+                            **({"privacy": uid_epoch} if uid_epoch is not None else {}),
+                        )
                         return
                     if time.monotonic() >= deadline:
                         return
@@ -246,7 +284,9 @@ class VoiceConversation:
 
         task = asyncio.create_task(greet())
         self.greeting_tasks[key] = task
-        task.add_done_callback(lambda done: self.greeting_tasks.pop(key, None))
+        task.add_done_callback(
+            lambda done: self.greeting_tasks.get(key) is done and self.greeting_tasks.pop(key, None)
+        )
 
     async def enroll(self, session, member, *, announce=False):
         if member.bot or not session.active:
@@ -287,13 +327,24 @@ class VoiceConversation:
         # An arrival is noticed even when he chooses not to comment on it.
         if random.random() < 0.5:
             return
+        privacy = self.privacy
+        epoch = privacy.write_epoch(member.id) if privacy else None
 
         async def greet():
             try:
                 deadline = time.monotonic() + 20
                 while session.active and member.id in session.participants:
                     if not session.busy() and not _someone_speaking(session) and session.jobs.empty():
+                        if privacy and privacy.write_epoch(member.id) != epoch:
+                            return
                         if await self._deletion_pending(member.id):
+                            return
+                        if (
+                            not session.active
+                            or member.id not in session.participants
+                            or session.busy()
+                            or (privacy and privacy.write_epoch(member.id) != epoch)
+                        ):
                             return
                         name = re.sub(r"[@#\x00-\x1f]", "", member.display_name)[:60].strip() or "you"
                         if self.name.lower() == "scaramouche":
@@ -325,7 +376,12 @@ class VoiceConversation:
                                 ]
                             )
                         submitted = time.monotonic()
-                        if await session.submit(member.id, "", reply=random.choice(lines)):
+                        if await session.submit(
+                            member.id,
+                            "",
+                            reply=random.choice(lines),
+                            **({"privacy": epoch} if epoch is not None else {}),
+                        ):
                             # their short welcome opens once the greeting has been heard: a greeting that never
                             # played used to open it anyway
                             task = getattr(session, "response_task", None)
@@ -344,7 +400,9 @@ class VoiceConversation:
 
         task = asyncio.create_task(greet())
         self.greeting_tasks[key] = task
-        task.add_done_callback(lambda done: self.greeting_tasks.pop(key, None))
+        task.add_done_callback(
+            lambda done: self.greeting_tasks.get(key) is done and self.greeting_tasks.pop(key, None)
+        )
 
     async def channel_deleted(self, channel):
         session = self.sessions.get(channel.guild.id)
@@ -659,6 +717,7 @@ class VoiceConversation:
                     mood_of=mood_of,
                     privacy_epoch=lambda uid: self.privacy.write_epoch(uid) if self.privacy else 0,
                     deletion_pending=self._deletion_pending,
+                    privacy=lambda: self.privacy,
                     name_of=lambda uid: getattr(ctx.guild.get_member(uid), "display_name", ""),
                     limits=Limits.from_env(),
                 )
