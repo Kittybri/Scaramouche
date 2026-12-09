@@ -479,8 +479,20 @@ def _still_theirs(request) -> bool:
     return check is None or bool(check())
 
 
-def _still_for_interaction(user_id, interaction):
+def _privacy_epoch_for(user_id, interaction=None):
+    if interaction is None:
+        interaction = CURRENT.get()
+        if getattr(interaction, "user_id", None) != user_id:
+            interaction = None
     epoch = getattr(interaction, "privacy_epoch", None)
+    if epoch is None:
+        epoch = PRIVACY_DELETION.write_epoch(user_id)
+    return epoch
+
+
+def _still_for_interaction(user_id, interaction=None, *, epoch=None):
+    if epoch is None:
+        epoch = getattr(interaction, "privacy_epoch", None)
     if epoch is None:
         return None
     return lambda: (
@@ -603,12 +615,17 @@ async def _vision_image_reply(
     image_bytes: bytes,
     mime_type: str,
     max_chars: int = 900,
+    still=None,
 ) -> str:
     import base64
 
+    if still is not None and not still():
+        raise ReplyWithdrawn()
     loop = asyncio.get_event_loop()
 
     def _run_primary():
+        if still is not None and not still():
+            raise ReplyWithdrawn()
         return ask_character_bot(
             BOT_NAME,
             prompt,
@@ -620,9 +637,11 @@ async def _vision_image_reply(
 
     try:
         reply = await loop.run_in_executor(None, _run_primary)
-    except asyncio.CancelledError:
+    except (asyncio.CancelledError, ReplyWithdrawn):
         raise
     except Exception as primary_exc:
+        if still is not None and not still():
+            raise ReplyWithdrawn()
         logger.warning(
             "primary vision provider unavailable; using Groq vision fallback",
             extra={"subsystem": "image_vision", "error_category": type(primary_exc).__name__},
@@ -636,6 +655,8 @@ async def _vision_image_reply(
         ]
 
         def _run_fallback():
+            if still is not None and not still():
+                raise ReplyWithdrawn()
             return ai.call_with_retry(
                 model=GROQ_VISION_MODEL,
                 max_completion_tokens=400,
@@ -643,10 +664,13 @@ async def _vision_image_reply(
                     {"role": "system", "content": system},
                     {"role": "user", "content": vision_content},
                 ],
+                **({"still": still} if still is not None else {}),
             )
 
         response = await loop.run_in_executor(None, _run_fallback)
         reply = response.choices[0].message.content if response.choices else ""
+    if still is not None and not still():
+        raise ReplyWithdrawn()
     return strip_narration((reply or "").strip())[:max_chars]
 
 
@@ -2031,15 +2055,53 @@ _STATEMENT = (
 # After an unpunctuated "and"/"so", cut before a new singular statement about someone (1-2 subject words,
 # possibly possessive like "Pearl's mom", with a singular/past verb), while keeping compound questions and
 # plural compound subjects whole ("how big Tokyo and Osaka are", "the weather in Kyoto and what is on in Osaka").
-_SINGULAR_STATEMENT = (
-    r"(?:(?:(?!(?:that|what|who|where|when|how|why|which|whether|if)(?:'s)?\b)[\w'-]+\s+){1,2}"
+_SINGULAR_SUBJECT_VERB = (
+    r"(?:(?!(?:that|what|who|where|when|how|why|which|whether|if)(?:'s)?\b)[\w'-]+\s+){1,2}"
     r"(?:is|was|has|had|isn't|wasn't|hasn't|hadn't"
     r"|lives|lived|works|worked|studies|studied|moves|moved|goes|went|flies|flew|lands|landed|arrives"
     r"|arrived|leaves|left|says|said|thinks|thought|wants|wanted|needs|needed|likes|liked|loves|loved|hates|hated|gets|got"
     r"|comes|came|stays|stayed|visits|visited|knows|knew|tells|told|calls|called|texts|texted|meets|met|wins|won|loses"
     r"|lost|feels|felt)\b"
-    r"|" + _POSSESSIVE_STATE + r")"
 )
+_SINGULAR_STATEMENT = r"(?:" + _SINGULAR_SUBJECT_VERB + r"|" + _POSSESSIVE_STATE + r")"
+_QUESTION_OPENER = re.compile(
+    r"^(?:when|where|who|what|which|why|whether|if|how(?:\s+(?:many|much|long|often|far|old|big|tall|fast))?)\b(?!'s\b)",
+    re.I,
+)
+_AUX_VERB = re.compile(
+    r"\b(?:is|are|am|was|were|be|been|being|do|does|did|have|has|had|will|would|can|could|shall|should|may|might|must"
+    r"|isn't|aren't|wasn't|weren't|don't|doesn't|didn't|haven't|hasn't|hadn't|won't|wouldn't|can't|couldn't|shouldn't|mustn't)\b"
+    r"|'(?:re|ve|ll|d|m)\b",
+    re.I,
+)
+_CLAUSE_VERB = re.compile(
+    r"(?:open|opens|opened|close|closes|closed|reopen|reopens|reopened|start|starts|started|begin|begins|began"
+    r"|end|ends|ended|finish|finishes|finished|run|runs|ran|play|plays|played|happen|happens|happened"
+    r"|occur|occurs|occurred|take|takes|took|make|makes|made|give|gives|gave|show|shows|showed"
+    r"|release|releases|released|publish|publishes|published|create|creates|created|air|airs|aired"
+    r"|premiere|premieres|premiered|drop|drops|dropped|launch|launches|launched|rain|rains|rained|snow|snows|snowed"
+    r"|cost|costs|last|lasts|lasted|stop|stops|stopped|depart|departs|departed|board|boards|boarded"
+    r"|turn|turns|turned|change|changes|changed|grow|grows|grew|fall|falls|fell|rise|rises|rose|die|dies|died"
+    r"|live|lives|lived|work|works|worked|study|studies|studied|move|moves|moved|go|goes|went|fly|flies|flew"
+    r"|land|lands|landed|arrive|arrives|arrived|leave|leaves|left|say|says|said|think|thinks|thought"
+    r"|want|wants|wanted|need|needs|needed|like|likes|liked|love|loves|loved|hate|hates|hated|get|gets|got"
+    r"|come|comes|came|stay|stays|stayed|visit|visits|visited|know|knows|knew|tell|tells|told|call|calls|called"
+    r"|text|texts|texted|meet|meets|met|win|wins|won|lose|loses|lost|feel|feels|felt|tour|tours|toured"
+    r"|sing|sings|sang|write|writes|wrote|build|builds|built|buy|buys|bought|sell|sells|sold|pay|pays|paid"
+    r"|eat|eats|ate|drink|drinks|drank|sleep|sleeps|slept|wake|wakes|woke|drive|drives|drove|ride|rides|rode"
+    r"|walk|walks|walked|talk|talks|talked|speak|speaks|spoke|read|reads|watch|watches|watched|see|sees|saw"
+    r"|hear|hears|heard|find|finds|found|keep|keeps|kept|hold|holds|held|bring|brings|brought|send|sends|sent"
+    r"|set|sets|put|puts|cut|cuts|break|breaks|broke|spend|spends|spent|save|saves|saved|help|helps|helped"
+    r"|try|tries|tried|use|uses|used|seem|seems|seemed|become|becomes|became|look|looks|looked|appear|appears|appeared"
+    r"|exist|exists|existed|belong|belongs|belonged|contain|contains|contained|include|includes|included"
+    r"|mean|means|meant|weigh|weighs|weighed|measure|measures|measured|reach|reaches|reached|pass|passes|passed"
+    r"|enter|enters|entered|exit|exits|exited|return|returns|returned|wait|waits|waited|sit|sits|sat|stand|stands|stood)",
+    re.I,
+)
+_QUESTION_DETERMINERS = frozenset({
+    "the", "a", "an", "this", "that", "these", "those", "my", "your", "his", "her", "its", "our", "their",
+    "many", "much", "some", "any", "every", "each", "no", "of", "in", "on", "at", "for", "to", "with", "from",
+})
 # Calling a search off: "Actually, don't search.", "Never mind", "No, don't.", "Forget it", "Scratch that"; not ruling
 # something out ("Don't search my address") or "never mind the rain"
 _SEARCH_CALLED_OFF = re.compile(
@@ -2066,7 +2128,9 @@ _QUERY_STOP = re.compile(
     r"|,\s*(?:(?:and|so)\s+)?(?=(?:my|i|i'm|i'll|i've|i'd|we|we're|our|it's|that's|there's|he|she|they|his|her|their"
     r"|also|btw|by\s+the\s+way|fyi|anyway)\b)"
     r"|,\s*(?:(?:and|so)\s+)?(?=" + _STATEMENT + r")"
-    r"|\s+(?:and|so)\s+(?=(?:my|i|i'm|i'll|i've|i'd|we|we're|we've|our|he|she|they)\b|" + _SINGULAR_STATEMENT + r")"
+    r"|\s+(?:and|so)\s+(?=(?:my|i|i'm|i'll|i've|i'd|we|we're|we've|our|he|she|they)\b|" + _POSSESSIVE_STATE + r")"
+    r"|\s+so\s+(?=" + _SINGULAR_SUBJECT_VERB + r")"
+    r"|(?P<and_stmt>\s+and\s+(?=" + _SINGULAR_SUBJECT_VERB + r"))"
     # their reason is not part of it: "tomorrow's weather, because my appointment is at noon", "..., since I'm out"
     r"|,\s*(?=(?:since|as|cause|cuz|coz)\b)"
     r"|\s+(?=(?:since|as|cause|cuz|coz)\s+(?:my|i|i'm|i'll|i've|we|we're|our|it's|there's)\b)",
@@ -2100,9 +2164,39 @@ _QUERY_END = re.compile(
 )
 
 
+def _unfinished_question_subject(before: str) -> bool:
+    """True when ``before`` opens a question and ends on a capitalized subject name with no verb yet,
+    so an unpunctuated ``and`` joins two subjects rather than starting a trailing remark."""
+    chunk = before.strip(" ,")
+    opener = _QUESTION_OPENER.match(chunk)
+    if not opener:
+        return False
+    tail = chunk[opener.end():].strip()
+    if not tail or _AUX_VERB.search(tail):
+        return False
+    words = re.findall(r"[A-Za-z][A-Za-z'-]*", tail)
+    if not words or not words[-1][0].isupper():
+        return False
+    prev = opener.group(0).split()[-1].lower()
+    for raw in words:
+        low = raw.lower()
+        if prev not in _QUESTION_DETERMINERS and raw.islower():
+            if _CLAUSE_VERB.fullmatch(low):
+                return False
+            if len(low) >= 4 and (low.endswith("ed") or low.endswith("s")):
+                return False
+        prev = low
+    return True
+
+
 def _query_part(text: str) -> str:
     """Only what they ask about: not what they rule out, their reasons or their own remarks after it, nor his name."""
-    return _QUERY_END.sub("", _QUERY_STOP.split(text)[0].strip(" ,"))
+    for match in _QUERY_STOP.finditer(text):
+        if match.group("and_stmt") and _unfinished_question_subject(text[:match.start()]):
+            continue
+        text = text[:match.start()]
+        break
+    return _QUERY_END.sub("", text.strip(" ,"))
 
 
 def _search_subject(text: str) -> str:
@@ -2247,11 +2341,37 @@ def _configured_provider_error(error):
 async def _generate_character_reply(context):
     reply = ""
     retry_context = context.user_prompt
+    pattern_hint = "recent phrasing"
     attempts = 0
     search_active = context.grounding_bundle is not None
     for attempt in range(CONFIG.response_attempts):
         if not _still_theirs(context.request):
             raise ReplyWithdrawn()
+        guard = getattr(context.request, "transcript_guard", None)
+        attempt_still = context.request.privacy_current
+        if guard is not None:
+            contributors_ok, rebuild_transcript = guard
+            if not contributors_ok():
+                if not callable(rebuild_transcript):
+                    raise ReplyWithdrawn()
+                rebuilt = rebuild_transcript()
+                if rebuilt is None:
+                    raise ReplyWithdrawn()
+                context.channel_prompt = rebuilt
+                if isinstance(context.request.voice_call, dict):
+                    context.request.voice_call["transcript"] = rebuilt
+                _assemble_response_prompt(context)
+                retry_context = (
+                    context.user_prompt
+                    + f"\n\nRETRY: The last draft repeated {pattern_hint}. "
+                    + "Answer the latest message with a fresh opening, sentence rhythm and closing phrase."
+                    if attempt
+                    else context.user_prompt
+                )
+
+            def attempt_still(_base=context.request.privacy_current, _ok=contributors_ok):
+                return (_base is None or bool(_base())) and bool(_ok())
+
         attempts = attempt + 1
         messages = (
             [{"role": "system", "content": context.system_prompt}]
@@ -2259,11 +2379,11 @@ async def _generate_character_reply(context):
             + [{"role": "user", "content": retry_context}]
         )
 
-        def _blocking():
+        def _blocking(_messages=messages, _still=attempt_still):
             return ai.call_with_retry(
                 model=GROQ_MODEL, max_completion_tokens=800,
-                messages=messages, temperature=0.9,
-                still=context.request.privacy_current,
+                messages=_messages, temperature=0.9,
+                still=_still,
             )
 
         try:
@@ -2484,25 +2604,34 @@ async def get_response(user_id, channel_id, user_message, user, display_name,
                        author_mention, use_search=False, extra_context="",
                        is_owner=False, channel_obj=None, is_dm=False,
                        prior_last_active: float | None = None, defer_delivery=False,
-                       interaction=None, voice_call=None, privacy_epoch=None):
+                       interaction=None, voice_call=None, privacy_epoch=None,
+                       transcript_guard=None):
     """Coordinate typed context, generation, learning, and final shaping."""
     # Taken before the reply is generated: if their data is deleted meanwhile (a voice reply keeps generating
     # after the call cancels it), nothing this reply would save is written back afterwards.
     if privacy_epoch is None:
         privacy_epoch = getattr(interaction, "privacy_epoch", None)
     if privacy_epoch is None:
+        current_interaction = CURRENT.get()
+        if getattr(current_interaction, "user_id", None) == user_id:
+            privacy_epoch = getattr(current_interaction, "privacy_epoch", None)
+    if privacy_epoch is None:
         privacy_epoch = PRIVACY_DELETION.write_epoch(user_id)
+    still = _still_for_interaction(user_id, epoch=privacy_epoch)
     request = ResponseRequest(
         user_id, channel_id, user_message, display_name, author_mention,
         use_search, extra_context, is_owner, channel_obj, is_dm,
         prior_last_active, voice_call=voice_call,
-        privacy_current=lambda: PRIVACY_DELETION.write_epoch(user_id) == privacy_epoch,
+        privacy_current=still,
+        transcript_guard=transcript_guard,
     )
     interaction = interaction or current_or_classify(
         user_message, user, user_id=user_id, channel_id=channel_id, is_dm=is_dm,
     )
     context = None
     try:
+        if still is not None and not still():
+            raise ReplyWithdrawn()
         context = await _load_response_context(request, user, interaction)
         generated = await _generate_character_reply(context)
     except asyncio.CancelledError:
@@ -4350,12 +4479,20 @@ async def _observe_prepared_message(message, interaction, prepared):
 
 async def _handle_pre_response_ownership(message, interaction, prepared):
     """Milestones/greetings may consume; summary persistence never does."""
+    epoch = getattr(interaction, "privacy_epoch", None)
+    still = _still_for_interaction(prepared.user_id, interaction)
+    still_ok = (lambda: True) if still is None else still
+    qai_kwargs = {"still": still} if still is not None else {}
+
     try:
-        if prepared.milestone and interaction.select("milestone"):
+        if prepared.milestone and still_ok() and interaction.select("milestone"):
             line = await qai(
                 f"You've had {prepared.message_count} messages with {message.author.display_name}. "
                 "Acknowledge while pretending you weren't counting. 1-2 sentences.", 150,
+                **qai_kwargs,
             )
+            if not still_ok() or not line:
+                return True
             await message.channel.send(f"{message.author.mention} {line}")
             return True
     except asyncio.CancelledError:
@@ -4368,9 +4505,9 @@ async def _handle_pre_response_ownership(message, interaction, prepared):
     try:
         anniversary_year = (
             await mem.claim_anniversary(prepared.user_id)
-            if interaction.allows("anniversary", preemptive=True) else 0
+            if still_ok() and interaction.allows("anniversary", preemptive=True) else 0
         )
-        if anniversary_year and interaction.select("anniversary"):
+        if anniversary_year and still_ok() and interaction.select("anniversary"):
             if anniversary_year == 1:
                 line = "A full year since you first appeared. Don't look so pleased—I only noticed because your persistence is statistically irritating."
             elif anniversary_year <= 3:
@@ -4390,16 +4527,23 @@ async def _handle_pre_response_ownership(message, interaction, prepared):
         hour = datetime.now().hour
         greeting_hour = 6 <= hour <= 10 or 22 <= hour <= 23
         if (interaction.allows("greeting", preemptive=True)
+                and still_ok()
                 and greeting_hour and prepared.romance
                 and await mem.should_greet(prepared.user_id)
+                and still_ok()
                 and interaction.select("greeting")):
             greeting_type = "morning" if 6 <= hour <= 10 else "late night"
             line = await qai(
                 f"It's {greeting_type}. {message.author.display_name} appeared. Send a "
                 f"{greeting_type} message in denial about why. 1-2 sentences.", 120,
+                **qai_kwargs,
             )
+            if not still_ok() or not line:
+                return True
             await message.channel.send(f"{message.author.mention} {line}")
-            await mem.mark_greeted(prepared.user_id)
+            async with PRIVACY_DELETION.writes(prepared.user_id, epoch) as may_write:
+                if may_write and still_ok():
+                    await mem.mark_greeted(prepared.user_id)
             return True
     except asyncio.CancelledError:
         raise
@@ -4409,19 +4553,26 @@ async def _handle_pre_response_ownership(message, interaction, prepared):
             return True
 
     try:
-        if interaction.allows("summary") and await mem.needs_summary(prepared.user_id):
+        if interaction.allows("summary") and still_ok() and await mem.needs_summary(prepared.user_id):
+            if not still_ok():
+                return False
             # The summary is used in server replies too, so it is written only from channels everyone in a server can
             # read (not DMs or private channels).
             recent = await mem.get_recent_messages(
                 prepared.user_id, 30, public_only=True, channel_ids=_public_channel_ids(),
             )
+            if not still_ok():
+                return False
             sample = " | ".join(recent[:20])[:800]
             summary = await qai(
                 f"Summarize your relationship with {message.author.display_name} based on: "
                 f"'{sample}'. Your compressed memory. 3-4 sentences.", 300,
+                **qai_kwargs,
             ) if recent else ""
-            if len((summary or "").strip()) >= 40:  # a stock fallback line ("Hmph.") never replaces a real summary
-                await mem.save_summary(prepared.user_id, summary)
+            if still_ok() and len((summary or "").strip()) >= 40:  # a stock fallback line ("Hmph.") never replaces a real summary
+                async with PRIVACY_DELETION.writes(prepared.user_id, epoch) as may_write:
+                    if may_write and still_ok():
+                        await mem.save_summary(prepared.user_id, summary)
     except asyncio.CancelledError:
         raise
     except Exception as exc:
@@ -4461,6 +4612,12 @@ async def _remember_media_delivery(message, interaction, prepared, kind, reply):
 async def _handle_video_media(message, interaction, prepared, video):
     import base64
 
+    still = _still_for_interaction(prepared.user_id, interaction)
+    still_ok = (lambda: True) if still is None else still
+    qai_kwargs = {"still": still} if still is not None else {}
+
+    if not still_ok():
+        return
     if video.size and video.size > MAX_VIDEO_BYTES:
         await message.reply("That video is too large. Keep it under 50 MB.")
         return
@@ -4474,6 +4631,8 @@ async def _handle_video_media(message, interaction, prepared, video):
         return
     except Exception as exc:
         _pipeline_error("video_download", exc, message, interaction, subsystem="media")
+        return
+    if not still_ok():
         return
     if len(video_bytes) > MAX_VIDEO_BYTES:
         await message.reply("That video is too large. Keep it under 50 MB.")
@@ -4490,11 +4649,16 @@ async def _handle_video_media(message, interaction, prepared, video):
     except Exception as exc:
         _pipeline_error("video_frame_extract", exc, message, interaction, subsystem="media")
         return
+    if not still_ok():
+        return
     if not frames:
         comment = await qai(
             f"{message.author.display_name} sent a video I couldn't process. "
             "React as Scaramouche — dismissive. 1 sentence.", 80,
+            **qai_kwargs,
         )
+        if not still_ok() or not comment:
+            return
         await message.reply(strip_narration(comment))
         return
 
@@ -4520,10 +4684,13 @@ async def _handle_video_media(message, interaction, prepared, video):
     })
 
     def _video_vision():
+        if not still_ok():
+            raise ReplyWithdrawn()
         return ai.call_with_retry(
             model=GROQ_VISION_MODEL, max_completion_tokens=400,
             messages=[{"role": "system", "content": system},
                       {"role": "user", "content": vision_content}],
+            **({"still": still} if still is not None else {}),
         )
 
     try:
@@ -4531,23 +4698,33 @@ async def _handle_video_media(message, interaction, prepared, video):
         reply = response.choices[0].message.content.strip() if response.choices else ""
     except asyncio.CancelledError:
         raise
+    except ReplyWithdrawn:
+        return
     except Exception as exc:
         _pipeline_error("video_vision_provider", exc, message, interaction, subsystem="provider")
         return
-    if not reply:
+    if not reply or not still_ok():
         return
     reply = strip_narration(reply)
     await message.reply(reply)
     await _remember_media_delivery(message, interaction, prepared, "video", reply)
-    await maybe_react(message, prepared.romance, interaction)
+    await maybe_react(message, prepared.romance, interaction, **qai_kwargs)
 
 
 async def _handle_image_media(message, interaction, prepared, image):
+    still = _still_for_interaction(prepared.user_id, interaction)
+    still_ok = (lambda: True) if still is None else still
+    qai_kwargs = {"still": still} if still is not None else {}
+
+    if not still_ok():
+        return
     if image.size and image.size > MAX_IMAGE_BYTES:
         await message.reply("That image is too large. Keep it under 20 MB.")
         return
     try:
         image_bytes = await asyncio.wait_for(image.read(use_cached=True), timeout=30)
+        if not still_ok():
+            return
         if len(image_bytes) > MAX_IMAGE_BYTES:
             await message.reply("That image is too large. Keep it under 20 MB.")
             return
@@ -4568,33 +4745,41 @@ async def _handle_image_media(message, interaction, prepared, image):
             system=system,
             image_bytes=image_bytes,
             mime_type=image.content_type or "image/jpeg",
+            **qai_kwargs,
         )
     except asyncio.CancelledError:
         raise
+    except ReplyWithdrawn:
+        return
     except (discord.NotFound, discord.Forbidden, discord.HTTPException, asyncio.TimeoutError) as exc:
         _pipeline_error("image_download", exc, message, interaction, subsystem="media")
         return
     except Exception as exc:
         _pipeline_error("image_vision_provider", exc, message, interaction, subsystem="provider")
+        if not still_ok():
+            return
         try:
             comment = await qai(
                 f"{message.author.display_name} posted an image. "
                 "React — dismissive or reluctantly intrigued. 1 sentence.", 100,
+                **qai_kwargs,
             )
         except asyncio.CancelledError:
             raise
         except Exception:
             comment = ""
+        if not still_ok():
+            return
         comment = strip_narration(comment or "").strip() or (
             "The image is refusing to cooperate. Describe the important part, and I'll judge it properly."
         )
         await message.reply(comment)
         return
-    if not reply:
+    if not reply or not still_ok():
         return
     await message.reply(reply)
     await _remember_media_delivery(message, interaction, prepared, "image", reply)
-    await maybe_react(message, prepared.romance, interaction)
+    await maybe_react(message, prepared.romance, interaction, **qai_kwargs)
 
 
 async def _handle_media(message, interaction, prepared):
@@ -4620,12 +4805,21 @@ async def _handle_media(message, interaction, prepared):
 async def _handle_special_trigger(message, interaction, prepared):
     content = prepared.content
     lowered = content.lower()
+    epoch = getattr(interaction, "privacy_epoch", None)
+    still = _still_for_interaction(prepared.user_id, interaction)
+    still_ok = (lambda: True) if still is None else still
+    qai_kwargs = {"still": still} if still is not None else {}
     try:
+        if not still_ok():
+            return False
         if VILLAIN_TRIGGER in lowered and interaction.select("villain"):
             line = await qai(
                 "Someone said 'you will never win'. Full theatrical villain monologue. "
                 "4-6 sentences. NO asterisk actions.", 400,
+                **qai_kwargs,
             )
+            if not still_ok() or not line:
+                return True
             await message.reply(strip_narration(line))
             return True
         if re.search(r"\bwanderer\b", lowered) and not re.search(r"\bthe wanderer\b", lowered):
@@ -4636,7 +4830,10 @@ async def _handle_special_trigger(message, interaction, prepared):
                 line = await qai(
                     "Someone mentioned 'wanderer' — some imposter who claims to be a version "
                     "of you. React with contempt or dismissal. 1 sentence. Sharp.", 80,
+                    **qai_kwargs,
                 )
+                if not still_ok() or not line:
+                    return True
                 await message.channel.send(strip_narration(line))
                 return True
         content_words = set(re.sub(r"[^\w\s]", "", lowered).split())
@@ -4645,30 +4842,44 @@ async def _handle_special_trigger(message, interaction, prepared):
                 "Someone mentioned your hat. React with disproportionate intensity while "
                 "pretending to be completely normal about it. 1-2 sentences. NO asterisk actions.",
                 150,
+                **qai_kwargs,
             )
+            if not still_ok() or not line:
+                return True
             await message.reply(strip_narration(line))
             return True
         if (any(re.search(pattern, lowered) for pattern in SLEEP_KW)
                 and random.random() < .35 and interaction.select("sleep")):
-            await message.channel.send(await _pick_fresh_pool_line(
+            line = await _pick_fresh_pool_line(
                 UNSOLICITED_SLEEP, channel_id=message.channel.id, user_id=prepared.user_id,
-            ))
+            )
+            if not still_ok():
+                return True
+            await message.channel.send(line)
             return True
         if (any(word in lowered for word in PLAN_KW)
                 and random.random() < .25 and interaction.select("plans")):
-            await message.channel.send(await _pick_fresh_pool_line(
+            line = await _pick_fresh_pool_line(
                 UNSOLICITED_PLANS, channel_id=message.channel.id, user_id=prepared.user_id,
-            ))
+            )
+            if not still_ok():
+                return True
+            await message.channel.send(line)
             return True
         if (prepared.romance and any(word in lowered for word in OTHER_BOT_KW)
                 and interaction.select("jealousy")):
             line = await qai(
                 f"{message.author.display_name} mentioned preferring something else. "
                 "Jealousy masked as contempt. 1-2 sentences.", 120,
+                **qai_kwargs,
             )
+            if not still_ok() or not line:
+                return True
             await message.reply(line)
             try:
-                await mem.update_mood(prepared.user_id, -1)
+                async with PRIVACY_DELETION.writes(prepared.user_id, epoch) as may_write:
+                    if may_write and still_ok():
+                        await mem.update_mood(prepared.user_id, -1)
             except (sqlite3.OperationalError, sqlite3.IntegrityError) as exc:
                 _pipeline_error("jealousy_mood", exc, message, interaction, subsystem="persistence")
             return True
@@ -5273,27 +5484,41 @@ async def _duo_autoplay_loop():
                     break
                 if not target_message:
                     continue
-                await mem.upsert_user(target_message.author.id, target_message.author.name, target_message.author.display_name)
-                user = await mem.get_user(target_message.author.id)
-                autoplay_prompt = _duo_autoplay_prompt(session)
-                if interview_mode:
-                    autoplay_prompt += f"\nPARTICIPANT_LATEST_ANSWER: {target_message.content[:500]}"
-                reply = await get_response(
-                    target_message.author.id,
-                    channel.id,
-                    autoplay_prompt,
-                    user,
-                    target_message.author.display_name,
-                    target_message.author.mention,
-                    extra_context="DUO_AUTOPLAY: the other bot already spoke. Follow up naturally, keep it brief, and do not re-explain their point.",
-                    channel_obj=channel,
-                    is_dm=not bool(getattr(channel, "guild", None)),
-                )
-                await channel.send(reply)
-                await mem.add_message(target_message.author.id, channel.id, "assistant", reply)
-                if session.get("awaiting_bot") == BOT_NAME and session.get("autoplay_remaining", 0) <= 1 and session.get("mode") in {"trial", "mission", "interrogate", "truthdare", "compare"}:
-                    await mem.resolve_duo_story(channel.id, session.get("mode", ""), reply[:180])
-                await mem.bump_duo_session(channel.id, BOT_NAME, partner_bot=PARTNER_NAME)
+                target_uid = target_message.author.id
+                epoch = PRIVACY_DELETION.write_epoch(target_uid)
+                still = _still_for_interaction(target_uid, epoch=epoch)
+                if not still() or await PRIVACY_DELETION.is_pending(target_uid) or not still():
+                    continue
+                async with PRIVACY_DELETION.writes(target_uid, epoch) as admitted:
+                    if not admitted or not still():
+                        continue
+                    await mem.upsert_user(target_uid, target_message.author.name, target_message.author.display_name)
+                    user = await mem.get_user(target_uid)
+                    if not still():
+                        continue
+                    autoplay_prompt = _duo_autoplay_prompt(session)
+                    if interview_mode:
+                        autoplay_prompt += f"\nPARTICIPANT_LATEST_ANSWER: {target_message.content[:500]}"
+                    reply = await get_response(
+                        target_uid,
+                        channel.id,
+                        autoplay_prompt,
+                        user,
+                        target_message.author.display_name,
+                        target_message.author.mention,
+                        extra_context="DUO_AUTOPLAY: the other bot already spoke. Follow up naturally, keep it brief, and do not re-explain their point.",
+                        channel_obj=channel,
+                        is_dm=not bool(getattr(channel, "guild", None)),
+                        privacy_epoch=epoch,
+                    )
+                    if not still():
+                        continue
+                    await channel.send(reply)
+                    if still():
+                        await mem.add_message(target_uid, channel.id, "assistant", reply)
+                        if session.get("awaiting_bot") == BOT_NAME and session.get("autoplay_remaining", 0) <= 1 and session.get("mode") in {"trial", "mission", "interrogate", "truthdare", "compare"}:
+                            await mem.resolve_duo_story(channel.id, session.get("mode", ""), reply[:180])
+                        await mem.bump_duo_session(channel.id, BOT_NAME, partner_bot=PARTNER_NAME)
             except asyncio.CancelledError:
                 raise
             except (discord.Forbidden, discord.NotFound) as exc:
@@ -5411,14 +5636,23 @@ async def safe_send(ctx, text):
     except Exception as e: log_error("safe_send", e)
 
 
-async def _reply_and_store(ctx, text: str):
+async def _reply_and_store(ctx, text: str, *, still=None, privacy_epoch=None):
+    if still is not None and not still():
+        return
     await safe_reply(ctx, text)
     try:
+        if still is not None and not still():
+            return
         duo = await mem.get_duo_session(ctx.channel.id)
-        await mem.add_message(ctx.author.id, ctx.channel.id, "assistant", text)
-        if duo and duo.get("awaiting_bot") == BOT_NAME and duo.get("autoplay_remaining", 0) <= 1 and duo.get("mode") in {"trial", "mission", "interrogate", "truthdare", "compare"}:
-            await mem.resolve_duo_story(ctx.channel.id, duo.get("mode", ""), text[:180])
-        await mem.bump_duo_session(ctx.channel.id, BOT_NAME, partner_bot=PARTNER_NAME)
+        if still is not None and not still():
+            return
+        async with PRIVACY_DELETION.writes(ctx.author.id, privacy_epoch) as may_write:
+            if not may_write or (still is not None and not still()):
+                return
+            await mem.add_message(ctx.author.id, ctx.channel.id, "assistant", text)
+            if duo and duo.get("awaiting_bot") == BOT_NAME and duo.get("autoplay_remaining", 0) <= 1 and duo.get("mode") in {"trial", "mission", "interrogate", "truthdare", "compare"}:
+                await mem.resolve_duo_story(ctx.channel.id, duo.get("mode", ""), text[:180])
+            await mem.bump_duo_session(ctx.channel.id, BOT_NAME, partner_bot=PARTNER_NAME)
     except Exception as e:
         log_error("reply_and_store", e)
 
@@ -5445,14 +5679,8 @@ async def voice_cmd(ctx,*,msg:str=None):
         if await VOICE_CONVERSATION.command(ctx, msg):
             return
         normalized = (msg or "").strip().lower()
-        current_interaction = CURRENT.get()
-        epoch = getattr(current_interaction, "privacy_epoch", None)
-        if epoch is None:
-            epoch = PRIVACY_DELETION.write_epoch(ctx.author.id)
-        still = lambda: (
-            not PRIVACY_DELETION.deleting(ctx.author.id)
-            and PRIVACY_DELETION.write_epoch(ctx.author.id) == epoch
-        )
+        epoch = _privacy_epoch_for(ctx.author.id)
+        still = _still_for_interaction(ctx.author.id, epoch=epoch)
         user=await _setup(ctx); mood_val=user.get("mood",0) if user else 0
         if normalized in {"on", "off", "status"}:
             if normalized == "status":
@@ -5987,9 +6215,13 @@ async def unmute_cmd(ctx,member:discord.Member=None):
 @bot.command(name="spar")
 async def spar_cmd(ctx,*,opening:str=None):
     try:
+        epoch = _privacy_epoch_for(ctx.author.id)
+        still = _still_for_interaction(ctx.author.id, epoch=epoch)
         user=await _setup(ctx)
+        if not still(): return
         prompt=f"{ctx.author.display_name} challenged you: '{opening or 'Come on then.'}'. Fire back. End with a challenge."
-        reply=await get_response(ctx.author.id,ctx.channel.id,prompt,user,ctx.author.display_name,ctx.author.mention)
+        reply=await get_response(ctx.author.id,ctx.channel.id,prompt,user,ctx.author.display_name,ctx.author.mention,privacy_epoch=epoch)
+        if not still(): return
         await safe_reply(ctx,reply)
     except Exception as e: log_error("spar_cmd",e)
 
@@ -6043,8 +6275,12 @@ async def ship_cmd(ctx,m1:discord.Member=None,m2:discord.Member=None):
 async def confess_cmd(ctx,*,confession:str=None):
     try:
         if not confession: await safe_reply(ctx,"Confess *what*?"); return
+        epoch = _privacy_epoch_for(ctx.author.id)
+        still = _still_for_interaction(ctx.author.id, epoch=epoch)
         user=await _setup(ctx)
-        reply=await get_response(ctx.author.id,ctx.channel.id,f"I have something to confess: {confession}",user,ctx.author.display_name,ctx.author.mention)
+        if not still(): return
+        reply=await get_response(ctx.author.id,ctx.channel.id,f"I have something to confess: {confession}",user,ctx.author.display_name,ctx.author.mention,privacy_epoch=epoch)
+        if not still(): return
         await safe_reply(ctx,reply)
     except Exception as e: log_error("confess_cmd",e)
 
@@ -6102,8 +6338,12 @@ async def conspiracy_cmd(ctx,*,topic:str=None):
 async def therapy_cmd(ctx,*,problem:str=None):
     try:
         if not problem: await safe_reply(ctx,"What's your problem."); return
+        epoch = _privacy_epoch_for(ctx.author.id)
+        still = _still_for_interaction(ctx.author.id, epoch=epoch)
         user=await _setup(ctx)
-        reply=await get_response(ctx.author.id,ctx.channel.id,f"I need advice about: {problem}",user,ctx.author.display_name,ctx.author.mention)
+        if not still(): return
+        reply=await get_response(ctx.author.id,ctx.channel.id,f"I need advice about: {problem}",user,ctx.author.display_name,ctx.author.mention,privacy_epoch=epoch)
+        if not still(): return
         await safe_reply(ctx,reply)
     except Exception as e: log_error("therapy_cmd",e)
 
@@ -6349,8 +6589,12 @@ async def scaraslowmode_cmd(ctx, seconds: int = 5, duration: int = 60):
 async def lore_cmd(ctx,*,topic:str=None):
     try:
         if not topic: await safe_reply(ctx,"Lore about *what*?"); return
+        epoch = _privacy_epoch_for(ctx.author.id)
+        still = _still_for_interaction(ctx.author.id, epoch=epoch)
         user=await _setup(ctx)
-        reply=await get_response(ctx.author.id,ctx.channel.id,f"Tell me about this Genshin lore from your perspective: {topic}",user,ctx.author.display_name,ctx.author.mention)
+        if not still(): return
+        reply=await get_response(ctx.author.id,ctx.channel.id,f"Tell me about this Genshin lore from your perspective: {topic}",user,ctx.author.display_name,ctx.author.mention,privacy_epoch=epoch)
+        if not still(): return
         await safe_reply(ctx,reply)
     except Exception as e: log_error("lore_cmd",e)
 
@@ -6358,8 +6602,12 @@ async def lore_cmd(ctx,*,topic:str=None):
 async def search_cmd(ctx,*,query:str=None):
     try:
         if not query: await safe_reply(ctx,"Search for *what*?"); return
+        epoch = _privacy_epoch_for(ctx.author.id)
+        still = _still_for_interaction(ctx.author.id, epoch=epoch)
         user=await _setup(ctx)
-        reply=await get_response(ctx.author.id,ctx.channel.id,f"Search the web for: {query}.",user,ctx.author.display_name,ctx.author.mention,use_search=True)
+        if not still(): return
+        reply=await get_response(ctx.author.id,ctx.channel.id,f"Search the web for: {query}.",user,ctx.author.display_name,ctx.author.mention,use_search=True,privacy_epoch=epoch)
+        if not still(): return
         await safe_reply(ctx,reply)
     except Exception as e: log_error("search_cmd",e)
 
@@ -6367,8 +6615,12 @@ async def search_cmd(ctx,*,query:str=None):
 async def solve_cmd(ctx,*,problem:str=None):
     try:
         if not problem: await safe_reply(ctx,"Solve *what*?"); return
+        epoch = _privacy_epoch_for(ctx.author.id)
+        still = _still_for_interaction(ctx.author.id, epoch=epoch)
         user=await _setup(ctx)
-        reply=await get_response(ctx.author.id,ctx.channel.id,f"Solve or respond to this accurately: {problem}",user,ctx.author.display_name,ctx.author.mention,use_search=True)
+        if not still(): return
+        reply=await get_response(ctx.author.id,ctx.channel.id,f"Solve or respond to this accurately: {problem}",user,ctx.author.display_name,ctx.author.mention,use_search=True,privacy_epoch=epoch)
+        if not still(): return
         await safe_reply(ctx,reply)
     except Exception as e: log_error("solve_cmd",e)
 
@@ -6395,8 +6647,12 @@ async def remind_cmd(ctx,minutes:int=None,*,reminder:str=None):
 async def translate_cmd(ctx,*,text:str=None):
     try:
         if not text: await safe_reply(ctx,"Translate *what*?"); return
+        epoch = _privacy_epoch_for(ctx.author.id)
+        still = _still_for_interaction(ctx.author.id, epoch=epoch)
         user=await _setup(ctx)
-        reply=await get_response(ctx.author.id,ctx.channel.id,f"Rewrite this in your voice, keeping the meaning: '{text[:500]}'",user,ctx.author.display_name,ctx.author.mention)
+        if not still(): return
+        reply=await get_response(ctx.author.id,ctx.channel.id,f"Rewrite this in your voice, keeping the meaning: '{text[:500]}'",user,ctx.author.display_name,ctx.author.mention,privacy_epoch=epoch)
+        if not still(): return
         await safe_reply(ctx,reply)
     except Exception as e: log_error("translate_cmd",e)
 
@@ -6412,15 +6668,20 @@ async def insult_cmd(ctx,member:discord.Member=None):
 @bot.command(name="dm",aliases=["private","whisper"])
 async def dm_cmd(ctx,*,message:str=None):
     try:
+        epoch = _privacy_epoch_for(ctx.author.id)
+        still = _still_for_interaction(ctx.author.id, epoch=epoch)
         user=await _setup(ctx)
+        if not still(): return
         reply=await get_response(
             ctx.author.id,ctx.author.id,message or "The user wants to speak privately.",
             user,ctx.author.display_name,ctx.author.mention,is_dm=True,
-            defer_delivery=True,
+            defer_delivery=True,privacy_epoch=epoch,
         )
+        if not still(): return
         try:
             await ctx.author.send(reply)
-            await _record_delivered_reply(ctx.author.id, reply)
+            if not still(): return
+            await _record_delivered_reply(ctx.author.id, reply, privacy_epoch=epoch)
             await _run_home_roommate_side_effect(
                 ctx.message, CURRENT.get(), user_id=ctx.author.id, user=user,
                 is_dm=True, reply=reply,
@@ -6615,14 +6876,18 @@ async def both_cmd(ctx,*,prompt:str=None):
         if not prompt:
             await safe_reply(ctx,"Ask something worth answering.")
             return
+        epoch = _privacy_epoch_for(ctx.author.id)
+        still = _still_for_interaction(ctx.author.id, epoch=epoch)
         user=await _setup(ctx)
+        if not still(): return
         await _start_duo_mode(ctx, user, "both", prompt)
+        if not still(): return
         reply=await get_response(
             ctx.author.id,ctx.channel.id,prompt,user,ctx.author.display_name,ctx.author.mention,
             extra_context="TWO_BOT_MODE: The user explicitly wants both bots to answer. Keep it to one or two sentences and never speak for the other bot.",
-            channel_obj=ctx.channel
+            channel_obj=ctx.channel,privacy_epoch=epoch
         )
-        await _reply_and_store(ctx,reply)
+        await _reply_and_store(ctx,reply,still=still,privacy_epoch=epoch)
     except Exception as e: log_error("both_cmd",e)
 
 @bot.command(name="duet")
@@ -6631,15 +6896,19 @@ async def duet_cmd(ctx,*,prompt:str=None):
         if not prompt:
             await safe_reply(ctx,"Set the scene first.")
             return
+        epoch = _privacy_epoch_for(ctx.author.id)
+        still = _still_for_interaction(ctx.author.id, epoch=epoch)
         user=await _setup(ctx)
+        if not still(): return
         await _start_duo_mode(ctx, user, "duet", prompt)
+        if not still(): return
         reply=await get_response(
             ctx.author.id,ctx.channel.id,f"Contribute one turn to this shared two-bot scene: {prompt}",
             user,ctx.author.display_name,ctx.author.mention,
             extra_context="DUET_MODE: contribute one short in-character turn, leave space for the other bot, and avoid narration tags.",
-            channel_obj=ctx.channel
+            channel_obj=ctx.channel,privacy_epoch=epoch
         )
-        await _reply_and_store(ctx,reply)
+        await _reply_and_store(ctx,reply,still=still,privacy_epoch=epoch)
     except Exception as e: log_error("duet_cmd",e)
 
 @bot.command(name="argue")
@@ -6648,15 +6917,19 @@ async def argue_cmd(ctx,*,topic:str=None):
         if not topic:
             await safe_reply(ctx,"Argue about what.")
             return
+        epoch = _privacy_epoch_for(ctx.author.id)
+        still = _still_for_interaction(ctx.author.id, epoch=epoch)
         user=await _setup(ctx)
+        if not still(): return
         await _start_duo_mode(ctx, user, "argue", topic)
+        if not still(): return
         reply=await get_response(
             ctx.author.id,ctx.channel.id,f"The user started a deliberate two-bot argument about: {topic}",
             user,ctx.author.display_name,ctx.author.mention,
             extra_context="ARGUE_MODE: take a sharp stance, challenge the other bot directly, and keep it to one or two sentences.",
-            channel_obj=ctx.channel
+            channel_obj=ctx.channel,privacy_epoch=epoch
         )
-        await _reply_and_store(ctx,reply)
+        await _reply_and_store(ctx,reply,still=still,privacy_epoch=epoch)
     except Exception as e: log_error("argue_cmd",e)
 
 @bot.command(name="compare")
@@ -6665,15 +6938,19 @@ async def compare_cmd(ctx,*,topic:str=None):
         if not topic:
             await safe_reply(ctx,"Compare what.")
             return
+        epoch = _privacy_epoch_for(ctx.author.id)
+        still = _still_for_interaction(ctx.author.id, epoch=epoch)
         user=await _setup(ctx)
+        if not still(): return
         await _start_duo_mode(ctx, user, "compare", topic, story=True)
+        if not still(): return
         reply=await get_response(
             ctx.author.id,ctx.channel.id,f"Give your verdict on this and make your difference from Wanderer clear: {topic}",
             user,ctx.author.display_name,ctx.author.mention,
             extra_context="COMPARE_MODE: answer the prompt, then draw a quick contrast between your view and the other bot's likely view.",
-            channel_obj=ctx.channel
+            channel_obj=ctx.channel,privacy_epoch=epoch
         )
-        await _reply_and_store(ctx,reply)
+        await _reply_and_store(ctx,reply,still=still,privacy_epoch=epoch)
     except Exception as e: log_error("compare_cmd",e)
 
 @bot.command(name="interrogate")
@@ -6682,15 +6959,19 @@ async def interrogate_cmd(ctx,*,topic:str=None):
         if not topic:
             await safe_reply(ctx,"Interrogate what.")
             return
+        epoch = _privacy_epoch_for(ctx.author.id)
+        still = _still_for_interaction(ctx.author.id, epoch=epoch)
         user = await _setup(ctx)
+        if not still(): return
         await _start_duo_mode(ctx, user, "interrogate", topic, story=True, enemy=topic)
+        if not still(): return
         reply = await get_response(
             ctx.author.id, ctx.channel.id, f"Start a two-bot interrogation about: {topic}",
             user, ctx.author.display_name, ctx.author.mention,
             extra_context="INTERROGATE_MODE: ask one pointed question or accusation, as if cornering the target.",
-            channel_obj=ctx.channel
+            channel_obj=ctx.channel, privacy_epoch=epoch
         )
-        await _reply_and_store(ctx, reply)
+        await _reply_and_store(ctx, reply, still=still, privacy_epoch=epoch)
     except Exception as e: log_error("interrogate_cmd", e)
 
 @bot.command(name="choose")
@@ -6699,15 +6980,19 @@ async def choose_cmd(ctx,*,options:str=None):
         if not options or "|" not in options:
             await safe_reply(ctx,"Use `!choose option A | option B`.")
             return
+        epoch = _privacy_epoch_for(ctx.author.id)
+        still = _still_for_interaction(ctx.author.id, epoch=epoch)
         user = await _setup(ctx)
+        if not still(): return
         await _start_duo_mode(ctx, user, "compare", options, story=True)
+        if not still(): return
         reply = await get_response(
             ctx.author.id, ctx.channel.id, f"Choose between these options and justify it: {options}",
             user, ctx.author.display_name, ctx.author.mention,
             extra_context="CHOOSE_MODE: make a clear choice fast, then justify it sharply.",
-            channel_obj=ctx.channel
+            channel_obj=ctx.channel, privacy_epoch=epoch
         )
-        await _reply_and_store(ctx, reply)
+        await _reply_and_store(ctx, reply, still=still, privacy_epoch=epoch)
     except Exception as e: log_error("choose_cmd", e)
 
 @bot.command(name="trial")
@@ -6716,15 +7001,19 @@ async def trial_cmd(ctx,*,charge:str=None):
         if not charge:
             await safe_reply(ctx,"Put someone on trial for something.")
             return
+        epoch = _privacy_epoch_for(ctx.author.id)
+        still = _still_for_interaction(ctx.author.id, epoch=epoch)
         user = await _setup(ctx)
+        if not still(): return
         await _start_duo_mode(ctx, user, "trial", charge, story=True, enemy=charge)
+        if not still(): return
         reply = await get_response(
             ctx.author.id, ctx.channel.id, f"Open a two-bot trial about this charge: {charge}",
             user, ctx.author.display_name, ctx.author.mention,
             extra_context="TRIAL_MODE: deliver a prosecution or judgment opening with theatrical confidence.",
-            channel_obj=ctx.channel
+            channel_obj=ctx.channel, privacy_epoch=epoch
         )
-        await _reply_and_store(ctx, reply)
+        await _reply_and_store(ctx, reply, still=still, privacy_epoch=epoch)
     except Exception as e: log_error("trial_cmd", e)
 
 @bot.command(name="mission")
@@ -6733,30 +7022,38 @@ async def mission_cmd(ctx,*,objective:str=None):
         if not objective:
             await safe_reply(ctx,"Mission objective.")
             return
+        epoch = _privacy_epoch_for(ctx.author.id)
+        still = _still_for_interaction(ctx.author.id, epoch=epoch)
         user = await _setup(ctx)
+        if not still(): return
         await _start_duo_mode(ctx, user, "mission", objective, story=True, enemy=objective)
+        if not still(): return
         reply = await get_response(
             ctx.author.id, ctx.channel.id, f"Plan a two-bot mission around this objective: {objective}",
             user, ctx.author.display_name, ctx.author.mention,
             extra_context="MISSION_MODE: assign danger, leverage, and one clear tactical role.",
-            channel_obj=ctx.channel
+            channel_obj=ctx.channel, privacy_epoch=epoch
         )
-        await _reply_and_store(ctx, reply)
+        await _reply_and_store(ctx, reply, still=still, privacy_epoch=epoch)
     except Exception as e: log_error("mission_cmd", e)
 
 @bot.command(name="truthdare", aliases=["tod"])
 async def truthdare_cmd(ctx,*,prompt:str=None):
     try:
         topic = prompt or "truth or dare"
+        epoch = _privacy_epoch_for(ctx.author.id)
+        still = _still_for_interaction(ctx.author.id, epoch=epoch)
         user = await _setup(ctx)
+        if not still(): return
         await _start_duo_mode(ctx, user, "truthdare", topic, story=True)
+        if not still(): return
         reply = await get_response(
             ctx.author.id, ctx.channel.id, f"Start a two-bot truth-or-dare round with this setup: {topic}",
             user, ctx.author.display_name, ctx.author.mention,
             extra_context="TRUTHDARE_MODE: issue one pointed truth or dare challenge, leaving room for the other bot to escalate.",
-            channel_obj=ctx.channel
+            channel_obj=ctx.channel, privacy_epoch=epoch
         )
-        await _reply_and_store(ctx, reply)
+        await _reply_and_store(ctx, reply, still=still, privacy_epoch=epoch)
     except Exception as e: log_error("truthdare_cmd", e)
 
 
@@ -7370,8 +7667,12 @@ async def trust_cmd(ctx):
 async def whoami_cmd(ctx):
     try:
         if not is_owner_user(ctx.author.id): await safe_reply(ctx,"That command isn't for you."); return
+        epoch = _privacy_epoch_for(ctx.author.id)
+        still = _still_for_interaction(ctx.author.id, epoch=epoch)
         user=await _setup(ctx)
-        reply=await get_response(ctx.author.id,ctx.channel.id,"What do you actually think about the fact that I built you. Be honest.",user,ctx.author.display_name,ctx.author.mention,is_owner=True)
+        if not still(): return
+        reply=await get_response(ctx.author.id,ctx.channel.id,"What do you actually think about the fact that I built you. Be honest.",user,ctx.author.display_name,ctx.author.mention,is_owner=True,privacy_epoch=epoch)
+        if not still(): return
         await safe_reply(ctx,reply)
     except Exception as e: log_error("whoami_cmd",e)
 

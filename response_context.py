@@ -43,6 +43,7 @@ class ResponseRequest:
     # a live voice-call reply: {"length": "short" | "long" | "story", "transcript": what was said aloud lately}
     voice_call: Any = None
     privacy_current: Any = None
+    transcript_guard: Any = None
 
 
 @dataclass(frozen=True)

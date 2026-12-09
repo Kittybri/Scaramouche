@@ -33,8 +33,10 @@ class VoiceFeatureRouter:
         self.interruptions = defaultdict(lambda: deque(maxlen=6))
         self.pending_interrupt = set()
         self.mock_count = 0
+        self._revocations = defaultdict(int)
 
     def revoke(self, uid):
+        self._revocations[uid] += 1
         self.last.pop(uid, None)
         self.interruptions.pop(uid, None)
         self.pending_interrupt.discard(uid)
@@ -97,6 +99,7 @@ class VoiceFeatureRouter:
                 await self.owner.mem.clear_duo_session(self.session.channel_id)
             return {}
         if event.kind == "consent_revoked":
+            self._revocations[uid] += 1
             self.last.pop(uid, None)
             self.interruptions.pop(uid, None)
             self.pending_interrupt.discard(uid)
@@ -105,22 +108,43 @@ class VoiceFeatureRouter:
             if uid in self.session.participants and (still is None or still()):
                 self.pending_interrupt.add(uid)
             return {}
-        if still is None and uid:
+        if uid and event.kind in {"utterance_completed", "bot_spoken", "user_left"}:
+            rev_before = self._revocations[uid]
+            epochs = getattr(self.session, "epochs", None)
+            spk_epoch = epochs[uid] if epochs is not None else None
+            outer_still = still
             privacy = getattr(getattr(self.owner, "service", None), "privacy", None)
-            if privacy is not None:
-                epoch = privacy.write_epoch(uid)
+            if outer_still is None and privacy is not None:
+                p_epoch = privacy.write_epoch(uid)
 
                 def _still():
-                    return (
-                        not privacy.deleting(uid)
-                        and privacy.write_epoch(uid) == epoch
-                        and (event.kind == "user_left" or uid in self.session.participants)
-                    )
+                    if self._revocations[uid] != rev_before or not getattr(self.session, "active", True):
+                        return False
+                    if event.kind != "user_left":
+                        if uid not in self.session.participants:
+                            return False
+                        if epochs is not None and epochs[uid] != spk_epoch:
+                            return False
+                    return not privacy.deleting(uid) and privacy.write_epoch(uid) == p_epoch
 
-                async with privacy.writes(uid, epoch) as may_write:
-                    if not may_write:
+                async with privacy.writes(uid, p_epoch) as may_write:
+                    if not may_write or not _still():
                         return {}
                     return await self._handle_guarded_event(event, still=_still)
+
+            def _still():
+                if self._revocations[uid] != rev_before or not getattr(self.session, "active", True):
+                    return False
+                if event.kind != "user_left":
+                    if uid not in self.session.participants:
+                        return False
+                    if epochs is not None and epochs[uid] != spk_epoch:
+                        return False
+                if outer_still is not None and not outer_still():
+                    return False
+                return True
+
+            return await self._handle_guarded_event(event, still=_still)
         return await self._handle_guarded_event(event, still=still)
 
     async def _handle_guarded_event(self, event, *, still=None):

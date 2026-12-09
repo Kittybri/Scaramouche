@@ -80,6 +80,10 @@ class Utterance:
     # When their last voiced frame came in. ended is when the segment closed, up to the 600 ms packet gap later:
     # taken for the end of their speech, it made words they finished before he began a line count as its echo.
     last_voiced: float | None = None
+    # Captured synchronously when accepted in Session.enqueue so speech recorded during a deletion or invalidated
+    # before/during STT never enters the call transcript, features, or a backup STT retry.
+    privacy_epoch: int | None = None
+    during_deletion: bool = False
 
 
 @dataclass
@@ -240,7 +244,7 @@ def heard_text(payload) -> str:
 class STTProvider(Protocol):
     supports_partials: bool
 
-    async def transcribe(self, pcm: bytes) -> str: ...
+    async def transcribe(self, pcm: bytes, *, still=None) -> str: ...
 
 
 async def read_body(content, limit):
@@ -268,7 +272,9 @@ class GroqSTT:
         self.keys = [k for k in dict.fromkeys([key, *backup_keys]) if k]
         self._current = 0
 
-    async def transcribe(self, pcm):
+    async def transcribe(self, pcm, *, still=None):
+        if still is not None and not still():
+            return ""
         if not self.key:
             raise RuntimeError("stt_not_configured")
         if not pcm or len(pcm) > 640000:
@@ -282,20 +288,26 @@ class GroqSTT:
         wav_bytes = buf.getvalue()
         keys = self.keys or [self.key]
         for attempt in range(len(keys)):
+            if still is not None and not still():
+                return ""
             index = (self._current + attempt) % len(keys)
             try:
-                text = await self._request(wav_bytes, keys[index])
+                text = await self._request(wav_bytes, keys[index], still=still)
             except RuntimeError as exc:
                 if str(exc) == "stt_http_429" and attempt + 1 < len(keys):
+                    if still is not None and not still():
+                        return ""
                     continue
                 raise
             self._current = index
             return text
         raise RuntimeError("stt_http_429")
 
-    async def _request(self, wav_bytes, key):
+    async def _request(self, wav_bytes, key, *, still=None):
         import aiohttp
 
+        if still is not None and not still():
+            return ""
         form = aiohttp.FormData()
         form.add_field(
             "file", wav_bytes, filename="utterance.wav", content_type="audio/wav"
@@ -314,6 +326,8 @@ class GroqSTT:
             async with aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=10)
             ) as client:
+                if still is not None and not still():
+                    return ""
                 async with client.post(
                     "https://api.groq.com/openai/v1/audio/transcriptions",
                     headers={"Authorization": "Bearer " + key},
@@ -326,6 +340,8 @@ class GroqSTT:
                         raw = await read_body(response.content, 65536)
                     except ValueError:
                         raise RuntimeError("stt_response_too_large") from None
+                    if still is not None and not still():
+                        return ""
                     import json
 
                     return heard_text(json.loads(raw))

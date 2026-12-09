@@ -170,7 +170,9 @@ cancels async wrappers; an already-running SDK thread may finish its own timeout
 
 [Groq speech-to-text](https://console.groq.com/docs/speech-to-text) uses
 `whisper-large-v3-turbo`, WAV in memory, a 10-second HTTP deadline and no retry loop, except that a rate-limited
-key (HTTP 429) hands the same request to the next configured Groq key (`GROQ_API_KEY_2`, `GROQ_API_KEY_3`), once each.
+key (HTTP 429) hands the same request to the next configured Groq key (`GROQ_API_KEY_2`, `GROQ_API_KEY_3`), once each,
+rechecking the utterance's `still` callback before every attempt (including backup-key rotation and continuation audio)
+so deleted audio is never resent.
 This endpoint provides **final utterances, not streaming partials**. KEYWORD mode
 therefore waits for final STT and is slower than NATURAL mode. NATURAL does not
 wait for STT to stop output. Its configured 320ms threshold is a tuning value,
@@ -194,9 +196,16 @@ only a remark just before it, or something they ruled out), nothing is searched 
 instead of guessing. A query stops at a remark of their own or about someone else, an aside or a reason, also one
 joined on with "and" or "so" with or without a comma ("tomorrow's weather, my appointment is at noon", "the weather, and my appointment is at
 noon", "the weather, Pearl lives in Kyoto", "the weather in Kyoto, and Pearl's sick", "the weather in Kyoto, and Pearl's
-mom is at the hospital", "pharmacies in Kyoto and Pearl is at the hospital", "pharmacies in Kyoto and Pearl's mom is at the hospital", "the weather, by the way she's at the hospital", "tomorrow's weather
+mom is at the hospital", "pharmacies in Kyoto and Pearl is at the hospital", "pharmacies in Kyoto and Pearl's mom is at the hospital", "when the pharmacy opens and Pearl is at the hospital", "the weather, by the way she's at the hospital", "tomorrow's weather
 because I'm going out", "the weather so I know what to wear"), and at a refusal, also a polite one ("the weather,
-please don't include my address"), but not inside a number or a name ("3.5 miles", "Seattle, Washington") or at a
+please don't include my address"), but not inside a number or a name ("3.5 miles", "Seattle, Washington"), at an
+unpunctuated "and" joining two named subjects of one question before its verb (no listed verb or lowercase 4+ letter
+`-s`/`-es`/`-ed` word outside determiner/quantifier phrases before "and", and a capitalized name directly before "and":
+"when Romeo and Juliet was published",
+"when Tom and Jerry was created", "when Taylor Swift and Travis Kelce met", "how many games the Lakers and Celtics
+won last year", "who Simon and Garfunkel was", "where Lewis and Clark went", "whether Ben and Jerry's is open",
+"when the Beatles and the Stones toured"; ambiguous lowercase subjects and unlisted verbs such as "when the bakery bakes
+and Pearl is at the hospital" or "when the kids and Pearl was at the park" fall toward cutting), or at a
 compound query or question ("flights to Kyoto and Osaka", "how big Tokyo and Osaka are", "the weather in Kyoto and what's on in Osaka", "the movie and what's in it"); his name is not part of it ("Look up the weather, Scara"). The
 subject of "look it up" is cut the same way, and his name alone is no subject ("Scara, my appointment is at noon. Look
 it up." asks what to look up). A search they call off is not made ("Look up the weather in Kyoto. Actually, don't
@@ -247,7 +256,17 @@ warning).
 Privacy deletion and `!forget` also remove that person's lines from any live call transcript, cancel their queued
 arrival greetings, and drop speech of
 theirs still queued or being transcribed, and a warning he still owed them, so it cannot come back after the
-deletion. After the pending-deletion check (and after feature routing or `feature_router.permit`), the session
+deletion. When an utterance is accepted (`enqueue`), the session synchronously records whether a deletion of that
+speaker is already running along with their session speaker epoch and privacy write epoch, and carries one shared
+`still` callback through transcription (including backup-key rotation and continuation audio), feature handling, and
+reply generation/memory saves (`remember`). Speech accepted while a deletion is running is discarded before entering
+the call transcript or features even if transcription finishes after the deletion completes (spoken stop and leave
+controls still work). A reply's call transcript records the session speaker epoch and privacy write epoch of every
+contributing speaker (purged from `_transcript_snapshots` on `forget_lines` / `forget_speaker` so deleted words never
+linger in RAM); right before calling the reply generator (and on every provider retry or key rotation, or if a
+transcript block's snapshot lookup misses in `make_reply`), if any contributor's epochs changed or the snapshot is
+missing, the transcript is rebuilt from the current call log without their lines (or the reply is
+withdrawn fail-closed if the session stopped, the speaker left, or rebuilding is no longer possible). After the pending-deletion check (and after feature routing or `feature_router.permit`), the session
 rechecks that it is still active, the speaker is still enrolled, and neither their speaker epoch nor privacy write
 epoch changed before adding lines to the call transcript, invoking features, or playing audio. If the pending-deletion
 lookup hits a database error, the transcription worker fails closed (drops that utterance, records a bounded
@@ -255,21 +274,23 @@ lookup hits a database error, the transcription worker fails closed (drops that 
 three consecutive lookup failures hand over to `leave_after_failure("privacy_check_unavailable")` (resetting on
 success). Voice feature processing for an utterance runs inside `privacy.writes(uid, epoch)` with the utterance's
 privacy epoch (never held across speech synthesis or playback), and social-memory writes (`SocialStore.remember`,
-`duo_output`) and the Mockingbird `last` cache recheck the epoch right before writing. A reply that was already being
+`duo_output`) and the Mockingbird `last` cache recheck the shared `still` callback (including session speaker epoch
+and revocations, covering `!forget <topic>` and consent revocation) right before writing. A reply that was already being
 made for them when their deletion started (a voice reply keeps being
 generated after the call cancels it) saves nothing of theirs afterwards: not their message, mood or milestones,
 and not what he says to them; this holds for text replies too (including phrase-cooldown records). Once their deletion
-has started, nothing more of what they said goes to any search provider (checked again before each fallback provider
-and before page fetches), the reply generator (checked again after
-context loading, before every retry draft, and before every API-key rotation), post-response AI checks (`qai`,
-`maybe_react`, and `_maybe_food_comment`, checked after awaits and inside the blocking worker), or any voice
+has started, nothing more of what they said goes to any search provider (checked again before each provider fallback,
+before each provider endpoint retry, after URL/DNS resolution, and before every page request and redirect hop), the reply generator (checked again after
+context loading, before every retry draft, and before every API-key rotation), pre-response/media/special-trigger/post-response AI checks (relationship summaries, milestones, greetings, image/video vision, special triggers, `qai`,
+`maybe_react`, and `_maybe_food_comment`, checked after awaits and inside blocking workers), or any voice
 provider (Fish or its Google text-to-speech fallback, checked inside each blocking worker thread right before the
 external request, including after a Fish failure or empty audio), also for an answer
 begun before it or one waiting for a provider or worker thread still busy with an earlier job, and voicing a line (or reading their mood
 for it) only reads their profile, never makes it again. Voice-note delivery (`send_voice`) rechecks the privacy epoch
 immediately before uploading to Discord, distinguishes a withdrawn reply from an ordinary speech failure so it never
-falls back to text, and `!voice` carries the same privacy epoch through generation, upload, text fallback, and memory
-saves. Deletions for one person run one at a time; a retry button
+falls back to text, and commands calling `get_response` (`!voice`, `!search`, `!solve`, `!lore`, `!translate`,
+`!spar`, `!confess`, `!therapy`, `!dm`, duo commands, `!whoami`, and `/scaramouche`) capture the interaction's privacy
+epoch before their first `await` and carry it through generation, delivery, and memory saves. Deletions for one person run one at a time; a retry button
 reruns only its own unfinished request (never creating a new job after the automatic rerun finished) and the automatic
 rerun never creates a new job either. The deletion waits up to 5 seconds for a save already under way, so that it is
 deleted with the rest. A save still under way after that: the deletion deletes everything there is, stays queued, and

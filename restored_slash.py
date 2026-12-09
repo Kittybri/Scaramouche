@@ -35,6 +35,14 @@ class RestoredSlash:
         self.active.setdefault(i.user.id,set()).add(task)
         context=classify_interaction(text,user_id=i.user.id,channel_id=i.channel_id or i.user.id,
                                     guild_id=i.guild_id,command=True,direct=True)
+        epoch=self.privacy.write_epoch(i.user.id) if hasattr(self.privacy,'write_epoch') else None
+        if epoch is not None:
+            context.privacy_epoch=epoch
+        still=(
+            (lambda: (not self.privacy.deleting(i.user.id)) and self.privacy.write_epoch(i.user.id)==epoch)
+            if epoch is not None and hasattr(self.privacy,'deleting')
+            else ((lambda: self.privacy.write_epoch(i.user.id)==epoch) if epoch is not None else None)
+        )
         token=CURRENT.set(context)
         try:
             await i.response.defer(ephemeral=name!='duo')
@@ -60,11 +68,13 @@ class RestoredSlash:
                                ephemeral=True,allowed_mentions=discord.AllowedMentions.none())
             elif name=='scaramouche':
                 user=await self.setup(ctx)
+                if still is not None and not still(): return
                 answer=await self.respond(i.user.id,i.channel_id,text,user,i.user.display_name,i.user.mention,
                     channel_obj=i.channel,is_dm=i.guild is None,defer_delivery=True,interaction=context)
-                if await self.privacy.is_pending(i.user.id): return
+                if (still is not None and not still()) or await self.privacy.is_pending(i.user.id): return
                 await ctx.send(answer,ephemeral=True,allowed_mentions=discord.AllowedMentions.none())
-                await self.delivered(i.user.id,answer)
+                if still is not None and not still(): return
+                await self.delivered(i.user.id,answer,privacy_epoch=epoch)
                 # Deliberately do not put an ephemeral exchange into public channel
                 # history or the duo transcript.
             elif name=='pref_voice':

@@ -840,7 +840,7 @@ def test_router_gets_complete_continuation_once(tmp_path):
         ]
         observed = []
 
-        async def event(kind, uid=0, text="", data=None):
+        async def event(kind, uid=0, text="", data=None, **kwargs):
             if kind == "utterance_completed":
                 observed.append(text)
                 s.active = False  # stop after routing, no provider work in this test

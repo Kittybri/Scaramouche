@@ -588,7 +588,7 @@ def test_stt_lifecycle(outcome):
         release = asyncio.Event()
         entered = asyncio.Event()
 
-        async def transcribe(pcm):
+        async def transcribe(pcm, *, still=None):
             entered.set()
             await release.wait()
             if outcome == "error":

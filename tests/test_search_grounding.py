@@ -32,7 +32,7 @@ class FakeProvider:
         self.error = error
         self.calls = 0
 
-    async def search(self, query, limit):
+    async def search(self, query, limit, *, still=None):
         self.calls += 1
         if self.error:
             raise self.error
@@ -371,7 +371,7 @@ def test_bundle_bounds_fetches_and_preserves_partial_success():
     provider = FakeProvider("fake", rows)
     calls = []
 
-    async def fetcher(item):
+    async def fetcher(item, *, still=None):
         calls.append(item.url)
         if "source2" in item.url:
             raise search.SearchTimeout("slow")

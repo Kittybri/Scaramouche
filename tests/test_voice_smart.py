@@ -257,7 +257,7 @@ def _talk(monkeypatch, events, window=None):
 
         if window is not None:
             monkeypatch.setattr(session_module, "CONTINUATION_WINDOW_S", window)
-        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode())), respond=respond)
+        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm, **kw: pcm.decode())), respond=respond)
         s.active = True
         worker = asyncio.create_task(s.transcribe_loop())
         begin = time.monotonic()
@@ -481,13 +481,14 @@ def test_the_reply_pipeline_is_told_it_is_a_voice_call(monkeypatch):
             session = service.sessions[5]
             assert session.name_of(1) == "Test"
             assert session.stt.keys == ["test", "second-key"]
-            extra = ("Voice conversation: spoken dialogue only. Short. VOICE_LENGTH:short\n"
-                     "CALL_TRANSCRIPT_BEGIN (said aloud)\nTest: hello\nCALL_TRANSCRIPT_END\n  ")
+            session.note_line(1, "earlier")
+            transcript = session.call_transcript(answering=(1, "hello"))
+            extra = f"Voice conversation: spoken dialogue only. Short. VOICE_LENGTH:short\n{transcript}\n  "
             await session.respond(1, "hello", extra)
             kwargs = service.respond.await_args.kwargs
             assert kwargs["voice_call"] == {
                 "length": "short",
-                "transcript": "CALL_TRANSCRIPT_BEGIN (said aloud)\nTest: hello\nCALL_TRANSCRIPT_END",
+                "transcript": transcript,
             }
             assert kwargs["extra_context"] == "Voice conversation: spoken dialogue only. Short."
         finally:
@@ -789,6 +790,25 @@ def test_an_unclear_look_it_up_reaches_him_as_a_question_to_ask(runtime, monkeyp
     ("Look up the movie and what's in it", "the movie and what's in it"),
     ("Look up the weather in Kyoto and what is on in Osaka", "the weather in Kyoto and what is on in Osaka"),
     ("Look up the movie and where it was filmed", "the movie and where it was filmed"),
+    # ASTRA's round-3 review of 2687a99 (#9): unpunctuated "and" joining two subjects of one question stays whole,
+    # while a complete question before "and" still cuts a trailing statement about someone else
+    ("Look up when Romeo and Juliet was published", "when Romeo and Juliet was published"),
+    ("Look up when Tom and Jerry was created", "when Tom and Jerry was created"),
+    ("Look up when Taylor Swift and Travis Kelce met", "when Taylor Swift and Travis Kelce met"),
+    ("Look up how many games the Lakers and Celtics won last year", "how many games the Lakers and Celtics won last year"),
+    ("Look up when the Beatles and the Stones toured", "when the Beatles and the Stones toured"),
+    ("Look up when the pharmacy opens and Pearl is at the hospital", "when the pharmacy opens"),
+    ("Look up when Romeo and Juliet was published and Pearl is at the hospital", "when Romeo and Juliet was published"),
+    # Supervisor review #4: unlisted verbs and ambiguous lowercase subjects must cut safely; named compound subjects stay whole
+    ("Look up when the bakery bakes and Pearl is at the hospital", "when the bakery bakes"),
+    ("Look up when the ferry docks and Pearl's mom is waiting", "when the ferry docks"),
+    ("Look up where the parade marches and Pearl is at the hospital", "where the parade marches"),
+    ("Look up when the tulips bloom and Pearl is at the hospital", "when the tulips bloom"),
+    ("Look up when the shop shuts and Pearl is at the hospital", "when the shop shuts"),
+    ("Look up when the kids and Pearl was at the park", "when the kids"),
+    ("Look up who Simon and Garfunkel was", "who Simon and Garfunkel was"),
+    ("Look up where Lewis and Clark went", "where Lewis and Clark went"),
+    ("Look up whether Ben and Jerry's is open", "whether Ben and Jerry's is open"),
 ])
 def test_look_it_up_never_searches_a_remark_about_someone_else(runtime, monkeypatch, message, query):
     _, search = _enriched(runtime, monkeypatch, message, {"length": "long", "transcript": ""})

@@ -419,7 +419,7 @@ class _Player:
 def _live_session(script, replies):
     heard = []
 
-    async def transcribe(pcm):
+    async def transcribe(pcm, *, still=None):
         await asyncio.sleep(0.2)
         text = script.pop(0) if script else "Thank you."  # what Whisper says for noise
         heard.append(text)

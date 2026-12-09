@@ -114,7 +114,7 @@ Search-result caches are process-only and bounded:
 - ordinary public pages: fifteen minutes / 256 entries;
 - current public pages: two minutes / 128 entries.
 
-Query cache keys contain a provider name plus a SHA-256 digest of the normalized query, not the user's raw text. Page-cache keys are validated public URLs. No authenticated or private content is fetched or cached. Both `build_grounding_bundle` and `search_with_fallback` accept an optional `still` callback (forwarded from `bot._search_for` using the reply's privacy check) and recheck it before every search-provider fallback attempt, before URL/DNS safety filtering, and before each public-page fetch so a withdrawn query is never forwarded to another provider or fetched after deletion starts.
+Query cache keys contain a provider name plus a SHA-256 digest of the normalized query, not the user's raw text. Page-cache keys are validated public URLs. No authenticated or private content is fetched or cached. `build_grounding_bundle`, `search_with_fallback`, the search providers (`DuckDuckGoHTMLProvider`, `BraveSearchProvider`), `fetch_public_page`, and `SafeResolver` accept an optional `still` callback (forwarded from `bot._search_for` using the reply's privacy check) and recheck it immediately before every provider attempt, every provider endpoint retry (such as DuckDuckGo HTML→Lite), URL/DNS validation, and every public-page request and redirect hop so a withdrawn query or page retrieval stops immediately once deletion starts.
 
 ## Error handling and observability
 

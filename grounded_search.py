@@ -157,7 +157,9 @@ class ExtractedPage:
 class SearchProvider(Protocol):
     name: str
 
-    async def search(self, query: str, limit: int) -> list[SearchResult]:
+    async def search(
+        self, query: str, limit: int, *, still: Callable[[], bool] | None = None,
+    ) -> list[SearchResult]:
         ...
 
 
@@ -282,13 +284,18 @@ async def validate_public_url(
 class SafeResolver(AbstractResolver):
     """Re-check DNS results inside aiohttp to reduce DNS-rebinding exposure."""
 
-    def __init__(self):
+    def __init__(self, still: Callable[[], bool] | None = None):
         self._delegate = aiohttp.resolver.DefaultResolver()
+        self._still = still
 
     async def resolve(self, host: str, port: int = 0, family: int = socket.AF_INET):
+        if self._still is not None and not self._still():
+            raise OSError("search withdrawn")
         if _blocked_hostname(host):
             raise OSError("blocked hostname")
         results = await self._delegate.resolve(host, port, family)
+        if self._still is not None and not self._still():
+            raise OSError("search withdrawn")
         for item in results:
             if not _public_ip(str(item["host"])):
                 raise OSError("resolved address is not public")
@@ -388,25 +395,39 @@ class DuckDuckGoHTMLProvider:
         "https://lite.duckduckgo.com/lite/",
     )
 
-    async def search(self, query: str, limit: int) -> list[SearchResult]:
+    async def search(
+        self, query: str, limit: int, *, still: Callable[[], bool] | None = None,
+    ) -> list[SearchResult]:
+        if still is not None and not still():
+            return []
         timeout = aiohttp.ClientTimeout(total=SEARCH_TIMEOUT_SECONDS, connect=CONNECT_TIMEOUT_SECONDS)
         headers = {"User-Agent": SEARCH_USER_AGENT, "Accept-Language": "en-US,en;q=0.8"}
         last_error: SearchError | None = None
         try:
             async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
                 for endpoint in self.endpoints:
+                    if still is not None and not still():
+                        return []
                     try:
                         async with session.get(endpoint, params={"q": query[:600]}) as response:
+                            if still is not None and not still():
+                                return []
                             if response.status != 200:
                                 last_error = SearchHTTPError(response.status)
                                 continue
                             page = await response.text(errors="replace")
                     except asyncio.TimeoutError:
+                        if still is not None and not still():
+                            return []
                         last_error = SearchTimeout("DuckDuckGo timed out")
                         continue
                     except aiohttp.ClientError:
+                        if still is not None and not still():
+                            return []
                         last_error = SearchNetworkError("DuckDuckGo request failed")
                         continue
+                    if still is not None and not still():
+                        return []
                     parser = _DuckDuckGoParser()
                     try:
                         parser.feed(page)
@@ -423,6 +444,8 @@ class DuckDuckGoHTMLProvider:
                     last_error = SearchParseError("DuckDuckGo returned no recognizable result markup")
         except asyncio.CancelledError:
             raise
+        if still is not None and not still():
+            return []
         raise last_error or SearchNetworkError("DuckDuckGo search failed")
 
 
@@ -433,7 +456,11 @@ class BraveSearchProvider:
     def __init__(self, api_key: str):
         self._api_key = (api_key or "").strip()
 
-    async def search(self, query: str, limit: int) -> list[SearchResult]:
+    async def search(
+        self, query: str, limit: int, *, still: Callable[[], bool] | None = None,
+    ) -> list[SearchResult]:
+        if still is not None and not still():
+            return []
         if not self._api_key:
             raise SearchError("Brave is not configured")
         timeout = aiohttp.ClientTimeout(total=SEARCH_TIMEOUT_SECONDS, connect=CONNECT_TIMEOUT_SECONDS)
@@ -446,18 +473,28 @@ class BraveSearchProvider:
             params["freshness"] = "pm"
         try:
             async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
+                if still is not None and not still():
+                    return []
                 async with session.get(self.endpoint, params=params) as response:
+                    if still is not None and not still():
+                        return []
                     if response.status != 200:
                         raise SearchHTTPError(response.status)
                     payload = await response.json(content_type=None)
         except asyncio.CancelledError:
             raise
         except asyncio.TimeoutError as exc:
+            if still is not None and not still():
+                return []
             raise SearchTimeout("Brave timed out") from exc
         except aiohttp.ClientError as exc:
+            if still is not None and not still():
+                return []
             raise SearchNetworkError("Brave request failed") from exc
         except (ValueError, TypeError) as exc:
             raise SearchParseError("Brave returned malformed JSON") from exc
+        if still is not None and not still():
+            return []
         rows = payload.get("web", {}).get("results", []) if isinstance(payload, dict) else []
         results: list[SearchResult] = []
         for rank, item in enumerate(rows[:limit], 1):
@@ -522,14 +559,19 @@ async def search_with_fallback(
         if cached is not None:
             return [replace(item) for item in cached], provider.name, errors
         try:
-            results = await provider.search(query, min(MAX_SEARCH_RESULTS, max(1, limit)))
+            bounded_limit = min(MAX_SEARCH_RESULTS, max(1, limit))
+            results = await provider.search(query, bounded_limit, still=still)
         except asyncio.CancelledError:
             raise
         except SearchError as exc:
+            if still is not None and not still():
+                return [], "none", errors
             errors.append(f"{provider.name}:{exc.category}")
             _log_failure(provider.name, "search", exc)
             continue
         except Exception as exc:
+            if still is not None and not still():
+                return [], "none", errors
             errors.append(f"{provider.name}:unexpected")
             _log_failure(provider.name, "search", exc)
             continue
@@ -696,7 +738,10 @@ async def fetch_public_page(
     session: aiohttp.ClientSession | None = None,
     resolver: Callable[[str], Awaitable[list[str]]] = _default_host_resolver,
     current: bool = False,
-) -> ExtractedPage:
+    still: Callable[[], bool] | None = None,
+) -> ExtractedPage | None:
+    if still is not None and not still():
+        return None
     cache = _CURRENT_PAGE_CACHE if current else _PAGE_CACHE
     cached = cache.get(result.url)
     if cached is not None:
@@ -706,14 +751,20 @@ async def fetch_public_page(
         timeout = aiohttp.ClientTimeout(total=SEARCH_TIMEOUT_SECONDS, connect=CONNECT_TIMEOUT_SECONDS)
         session = aiohttp.ClientSession(
             headers={"User-Agent": SEARCH_USER_AGENT, "Accept": "text/html,text/plain;q=0.9"},
-            timeout=timeout, connector=aiohttp.TCPConnector(resolver=SafeResolver()),
+            timeout=timeout, connector=aiohttp.TCPConnector(resolver=SafeResolver(still=still)),
             cookie_jar=aiohttp.DummyCookieJar(), trust_env=False,
         )
     current = result.url
     try:
         for redirect_count in range(MAX_REDIRECTS + 1):
+            if still is not None and not still():
+                return None
             current = await validate_public_url(current, resolver=resolver)
+            if still is not None and not still():
+                return None
             async with session.get(current, allow_redirects=False) as response:
+                if still is not None and not still():
+                    return None
                 if response.status in {301, 302, 303, 307, 308}:
                     if redirect_count >= MAX_REDIRECTS:
                         raise SearchHTTPError(response.status, "redirect cap exceeded")
@@ -727,7 +778,11 @@ async def fetch_public_page(
                 content_type = response.headers.get("Content-Type", "").split(";", 1)[0].lower()
                 if content_type not in _ALLOWED_CONTENT_TYPES:
                     raise UnsupportedContentType(content_type or "missing content type")
+                if still is not None and not still():
+                    return None
                 payload = await _read_limited(response)
+                if still is not None and not still():
+                    return None
                 body = payload.decode(response.charset or "utf-8", errors="replace")
                 page = extract_page_text(body, content_type=content_type, url=current)
                 cache[result.url] = page
@@ -736,8 +791,12 @@ async def fetch_public_page(
     except asyncio.CancelledError:
         raise
     except asyncio.TimeoutError as exc:
+        if still is not None and not still():
+            return None
         raise SearchTimeout("source fetch timed out") from exc
     except aiohttp.ClientError as exc:
+        if still is not None and not still():
+            return None
         raise SearchNetworkError("source fetch failed") from exc
     finally:
         if owns_session:
@@ -955,17 +1014,24 @@ async def _filter_safe_results(
     results: list[SearchResult],
     *,
     resolver: Callable[[str], Awaitable[list[str]]] = _default_host_resolver,
+    still: Callable[[], bool] | None = None,
 ) -> tuple[list[SearchResult], list[str]]:
     semaphore = asyncio.Semaphore(MAX_FETCH_CONCURRENCY)
 
     async def check(item: SearchResult):
         async with semaphore:
+            if still is not None and not still():
+                return None, ""
             try:
                 url = await validate_public_url(item.url, resolver=resolver)
+                if still is not None and not still():
+                    return None, ""
                 return replace(item, url=url, domain=_domain(url)), ""
             except asyncio.CancelledError:
                 raise
             except SearchError as exc:
+                if still is not None and not still():
+                    return None, ""
                 _log_failure(item.provider, "url_filter", exc, domain=item.domain)
                 return None, f"{item.provider}:{exc.category}"
 
@@ -995,7 +1061,9 @@ async def build_grounding_bundle(
         return GroundingBundle(
             query=text, current_info_requested=current, errors=tuple(errors),
         )
-    safe_results, security_errors = await _filter_safe_results(results, resolver=resolver)
+    safe_results, security_errors = await _filter_safe_results(
+        results, resolver=resolver, still=still,
+    )
     errors.extend(security_errors)
     if still is not None and not still():
         return GroundingBundle(
@@ -1023,7 +1091,7 @@ async def build_grounding_bundle(
     by_url = {item.url: item for item in safe_results}
     semaphore = asyncio.Semaphore(MAX_FETCH_CONCURRENCY)
     timeout = aiohttp.ClientTimeout(total=SEARCH_TIMEOUT_SECONDS, connect=CONNECT_TIMEOUT_SECONDS)
-    connector = aiohttp.TCPConnector(resolver=SafeResolver()) if fetcher is None else None
+    connector = aiohttp.TCPConnector(resolver=SafeResolver(still=still)) if fetcher is None else None
     session = aiohttp.ClientSession(
         headers={"User-Agent": SEARCH_USER_AGENT, "Accept": "text/html,text/plain;q=0.9"},
         timeout=timeout, connector=connector, cookie_jar=aiohttp.DummyCookieJar(), trust_env=False,
@@ -1035,12 +1103,14 @@ async def build_grounding_bundle(
             async with semaphore:
                 if still is not None and not still():
                     return None
-                page = (
-                    await fetcher(result) if fetcher
-                    else await fetch_public_page(
-                        result, session=session, resolver=resolver, current=current,
+                if fetcher is not None:
+                    page = await fetcher(result, still=still)
+                else:
+                    page = await fetch_public_page(
+                        result, session=session, resolver=resolver, current=current, still=still,
                     )
-                )
+            if page is None or (still is not None and not still()):
+                return None
             excerpt = select_relevant_excerpts(text, page)
             if not excerpt:
                 return None
@@ -1052,10 +1122,14 @@ async def build_grounding_bundle(
         except asyncio.CancelledError:
             raise
         except SearchError as exc:
+            if still is not None and not still():
+                return None
             errors.append(f"{result.provider}:{exc.category}")
             _log_failure(result.provider, "fetch", exc, domain=result.domain)
             return None
         except Exception as exc:
+            if still is not None and not still():
+                return None
             errors.append(f"{result.provider}:unexpected")
             _log_failure(result.provider, "fetch", exc, domain=result.domain)
             return None
@@ -1065,6 +1139,10 @@ async def build_grounding_bundle(
     finally:
         if session is not None:
             await session.close()
+    if still is not None and not still():
+        return GroundingBundle(
+            query=text, current_info_requested=current, errors=tuple(errors),
+        )
     fetched_by_url = {item.url: item for item in fetched if item}
     evidence = [fetched_by_url.get(item.url, item) for item in preliminary]
     selected = rank_evidence(evidence, text, current=current, limit=3)

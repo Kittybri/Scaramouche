@@ -52,7 +52,7 @@ def _service():
 def test_a_spoken_credential_never_reaches_the_transcript_or_the_model():
     async def check():
         said = []
-        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode())),
+        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm, **kw: pcm.decode())),
                          synthesize=AsyncMock(side_effect=lambda uid, text: said.append(text) or b"a"))
         s.active = True
         worker = asyncio.create_task(s.transcribe_loop())
@@ -251,7 +251,7 @@ def test_asking_him_to_go_on_does_not_stop_him(line, stops, go_on):
 
 def test_the_listener_keeps_him_talking_when_asked_to():
     async def check():
-        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode())))
+        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm, **kw: pcm.decode())))
         s.active = True
         s.focus, s.focus_until = 1, time.monotonic() + 60
         s.interrupt = AsyncMock()
@@ -271,7 +271,7 @@ def test_speech_in_flight_when_their_data_is_deleted_is_dropped():
     async def check():
         release = asyncio.Event()
 
-        async def transcribe(pcm):
+        async def transcribe(pcm, *, still=None):
             await release.wait()            # still being transcribed when the deletion runs
             return pcm.decode()
 
@@ -296,7 +296,7 @@ def test_speech_in_flight_when_their_data_is_deleted_is_dropped():
 
 def test_keep_going_lets_him_finish_without_another_reply():
     async def check():
-        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode())))
+        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm, **kw: pcm.decode())))
         s.active = True
         s.focus, s.focus_until = 1, time.monotonic() + 60
         s.interrupt = AsyncMock()
@@ -395,7 +395,7 @@ def test_saying_what_he_said_long_ago_is_not_echo():
 def test_the_credential_warning_waits_its_turn_instead_of_being_skipped():
     async def check():
         said = []
-        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode())),
+        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm, **kw: pcm.decode())),
                          synthesize=AsyncMock(side_effect=lambda uid, text: said.append(text) or b"a"))
         s.active = True
         busy = asyncio.get_running_loop().create_future()
@@ -437,7 +437,7 @@ def test_only_an_invitation_makes_him_join(text, joins):
 
 def test_deletion_cancels_a_pending_answer_and_hears_what_comes_next():
     async def check():
-        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode())))
+        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm, **kw: pcm.decode())))
         s.active = True
         service = _service()
         service.sessions[5] = s
@@ -490,7 +490,7 @@ def test_a_line_that_never_played_is_not_taken_for_echo():
 
 def test_a_dropped_turn_leaves_him_listening():
     async def check():
-        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode())))
+        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm, **kw: pcm.decode())))
         s.active = True
         worker = asyncio.create_task(s.transcribe_loop())
         _hear(s, 1, "yeah")                                  # a listener's acknowledgement, not a turn
@@ -879,7 +879,7 @@ def test_go_on_inside_something_else_is_heard_while_he_talks(line):
     assert not asks_to_go_on(line)
 
     async def check():
-        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode())))
+        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm, **kw: pcm.decode())))
         s.active = True
         s.focus, s.focus_until = 1, time.monotonic() + 60
         s.interrupt = AsyncMock()
@@ -969,7 +969,7 @@ def test_he_joins_only_when_he_is_the_one_asked_to_come_in(text, in_voice, join)
 def test_the_person_he_is_answering_is_the_one_who_can_talk_over_him(speaker, stops):
     """Talking with Kit, he greets Pearl and answers her: her words over his reply stop him, Kit's do not."""
     async def check():
-        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode())))
+        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm, **kw: pcm.decode())))
         s.active = True
         s.focus, s.focus_until = 1, time.monotonic() + 60     # Kit keeps his attention
         s.interrupt = AsyncMock()
@@ -1009,7 +1009,7 @@ def test_in_natural_mode_too_only_the_person_he_is_answering_stops_him():
 
 def test_his_focus_can_still_tell_him_to_stop_while_he_answers_someone_else():
     async def check():
-        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode())))
+        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm, **kw: pcm.decode())))
         s.active = True
         s.focus, s.focus_until = 1, time.monotonic() + 60
         s.interrupt = AsyncMock()
@@ -1028,7 +1028,7 @@ def test_his_focus_can_still_tell_him_to_stop_while_he_answers_someone_else():
 def test_the_person_he_is_answering_can_say_wait_before_he_speaks():
     """While he is still preparing Pearl's answer (thinking, not speaking), her "wait" stops it."""
     async def check():
-        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode())))
+        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm, **kw: pcm.decode())))
         s.active = True
         s.focus, s.focus_until = 1, time.monotonic() + 60
         s.interrupt = AsyncMock()
@@ -1280,7 +1280,7 @@ def test_a_question_from_someone_else_does_not_push_out_the_credential_warning()
     the only waiting place, and the warning was never said."""
     async def check():
         said = []
-        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode())),
+        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm, **kw: pcm.decode())),
                          synthesize=AsyncMock(side_effect=lambda uid, text: said.append(text) or b"a"))
         s.participants = {1, 2, 3}
         s.active = True
@@ -1308,7 +1308,7 @@ def test_a_question_from_someone_else_does_not_push_out_the_credential_warning()
 
 def test_an_owed_warning_goes_when_their_data_is_deleted():
     async def check():
-        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode())))
+        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm, **kw: pcm.decode())))
         s.active = True
         s.response_task = asyncio.get_running_loop().create_future()
         worker = asyncio.create_task(s.transcribe_loop())
@@ -1325,7 +1325,7 @@ def test_an_owed_warning_goes_when_their_data_is_deleted():
 
 def test_an_owed_warning_goes_when_the_call_stops():
     async def check():
-        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode())))
+        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm, **kw: pcm.decode())))
         s.active = True
         s.response_task = asyncio.get_running_loop().create_future()
         worker = asyncio.create_task(s.transcribe_loop())
@@ -1343,7 +1343,7 @@ def test_an_owed_warning_goes_when_the_call_stops():
 def test_he_owes_one_warning_however_often_it_is_said():
     async def check():
         said = []
-        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode())),
+        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm, **kw: pcm.decode())),
                          synthesize=AsyncMock(side_effect=lambda uid, text: said.append(text) or b"a"))
         s.active = True
         busy = asyncio.get_running_loop().create_future()
@@ -1368,7 +1368,7 @@ def test_a_warning_owed_during_a_long_reply_is_still_said_after_it(monkeypatch):
 
     async def check():
         said = []
-        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode())),
+        s = make_session(stt=NS(transcribe=AsyncMock(side_effect=lambda pcm, **kw: pcm.decode())),
                          synthesize=AsyncMock(side_effect=lambda uid, text: said.append(text) or b"a"))
         s.active = True
         busy = asyncio.get_running_loop().create_future()
@@ -2989,7 +2989,7 @@ def test_speech_during_a_pending_deletion_does_not_enter_call_transcript_or_feat
             session = service.sessions[5]
             session.participants.add(2)
             session.segmenter = NS(users={}, metrics={}, speaking=lambda: set())
-            session.stt = NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode()))
+            session.stt = NS(transcribe=AsyncMock(side_effect=lambda pcm, **kw: pcm.decode()))
             session.feature_router = NS(handle_event=AsyncMock(return_value={}), permit=AsyncMock(return_value=True),
                                         revoke=Mock())
             leave_spy = AsyncMock()
@@ -3104,7 +3104,7 @@ def test_deletion_pending_db_error_fails_closed_and_keeps_transcribe_loop_alive(
         leave_spy = AsyncMock()
         on_failed = AsyncMock()
         s = make_session(
-            stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode())),
+            stt=NS(transcribe=AsyncMock(side_effect=lambda pcm, **kw: pcm.decode())),
             deletion_pending=flaky_pending,
             on_spoken_leave=leave_spy,
             on_failed=on_failed,
@@ -3163,7 +3163,7 @@ def test_consecutive_deletion_pending_failures_trigger_leave_after_failure_and_s
 
         on_failed = AsyncMock()
         s = make_session(
-            stt=NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode())),
+            stt=NS(transcribe=AsyncMock(side_effect=lambda pcm, **kw: pcm.decode())),
             deletion_pending=pending,
             on_failed=on_failed,
         )
@@ -3223,7 +3223,7 @@ def test_delayed_deletion_pending_lookup_drops_speech_after_deletion_or_leave(
             session = service.sessions[5]
             session.participants.add(2)
             session.segmenter = NS(users={}, metrics={}, speaking=lambda: set())
-            session.stt = NS(transcribe=AsyncMock(side_effect=lambda pcm: pcm.decode()))
+            session.stt = NS(transcribe=AsyncMock(side_effect=lambda pcm, **kw: pcm.decode()))
             session.feature_router = NS(
                 handle_event=AsyncMock(return_value={}),
                 permit=AsyncMock(return_value=True),
@@ -3632,7 +3632,7 @@ def test_search_fallback_never_calls_second_provider_after_deletion(runtime, mon
         class FirstProvider:
             name = "first"
 
-            async def search(self, query, limit):
+            async def search(self, query, limit, *, still=None):
                 first_queries.append(query)
                 paused.set()
                 await release.wait()
@@ -3641,7 +3641,7 @@ def test_search_fallback_never_calls_second_provider_after_deletion(runtime, mon
         class SecondProvider:
             name = "second"
 
-            async def search(self, query, limit):
+            async def search(self, query, limit, *, still=None):
                 second_queries.append(query)
                 return [grounded_search.SearchResult(
                     "Kyoto Pharmacy", "https://example.com/kyoto", "example.com", "Open late", provider="second",
@@ -3986,5 +3986,1474 @@ def test_playback_rechecks_privacy_after_feature_permit_await(tmp_path):
         await asyncio.wait_for(task, 5)
         playback.play.assert_not_awaited()
         assert s.synthesize.await_count == 1
+
+    asyncio.run(check())
+
+
+# ── ASTRA's round-3 review of 2687a99 ────────────────────────────────────────
+def test_deleted_speaker_lines_never_reach_ai_through_another_persons_reply(runtime, monkeypatch, tmp_path):
+    """ASTRA (2687a99) #1: Pearl's deleted lines must never reach the AI through Kit's pending or in-flight reply,
+    while an unchanged call transcript still reaches the reply generator as before."""
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        memory = _memory(tmp_path)
+        await memory.init()
+        await memory.upsert_user(1, "kit", "Kit")
+        await memory.upsert_user(2, "pearl", "Pearl")
+        service, ctx, _ = _started_voice(monkeypatch)
+        service.mem = memory
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {
+            "memory_local": memory.reset_user_local,
+            "memory_shared": memory.reset_user_shared,
+            "voice_call_transcript": service.forget_call_lines,
+        })
+        deletion.settle_seconds = 0.05
+        service.privacy = deletion
+        seen_contexts = []
+
+        async def fake_respond(uid, text, context):
+            seen_contexts.append((uid, text, context))
+            return "Fine."
+
+        try:
+            await service.command(ctx, "start")
+            session = service.sessions[5]
+            session.participants.update({1, 2})
+            session.name_of = lambda uid: {1: "Kit", 2: "Pearl"}.get(uid, "Someone")
+            session.playback = NS(play=AsyncMock(return_value=True), stop=AsyncMock(),
+                                  vc=NS(is_playing=lambda: False), source=None)
+            session.synthesize = AsyncMock(return_value=b"audio")
+            session.respond = fake_respond
+
+            # Control: when no contributor changed, Kit's reply receives Pearl's line as before.
+            session.note_line(2, "My appointment is on Tuesday.")
+            session.note_line(1, "Scara, what did Pearl just say?")
+            await session.answer(1, "Scara, what did Pearl just say?", session.generation, session.epochs[1])
+            assert len(seen_contexts) == 1
+            assert "appointment" in seen_contexts[0][2]
+
+            # Repro: hold AI provider busy, complete Pearl's deletion, confirm lines are gone, release provider.
+            seen_contexts.clear()
+            await session.provider_slots["llm"].acquire()
+            try:
+                answer_task = asyncio.create_task(
+                    session.answer(1, "Scara, what did Pearl just say?", session.generation, session.epochs[1])
+                )
+                await asyncio.sleep(0.05)  # answer has built the transcript and is waiting on the LLM slot
+                assert (await deletion.run(2)).complete
+                assert "appointment" not in session.call_transcript()
+            finally:
+                session.provider_slots["llm"].release()
+            await asyncio.wait_for(answer_task, 5)
+            assert len(seen_contexts) == 1
+            assert "appointment" not in seen_contexts[0][2]
+
+            # Real integration -> bot.get_response paused in _load_response_context while Pearl is deleted.
+            monkeypatch.setattr(runtime, "mem", memory)
+            monkeypatch.setattr(runtime, "PRIVACY_DELETION", deletion)
+            monkeypatch.setattr(runtime, "_learn_user_state", AsyncMock())
+            monkeypatch.setattr(runtime, "_self_model_policy", lambda: NS(observe=AsyncMock()))
+            ai_prompts = []
+
+            def fake_create(**kwargs):
+                ai_prompts.append(kwargs["messages"])
+                return NS(choices=[NS(message=NS(content="Nothing worth repeating."))])
+
+            monkeypatch.setattr(runtime.ai, "_clients", [NS(chat=NS(completions=NS(create=fake_create)))])
+            monkeypatch.setattr(runtime.ai, "_idx", 0)
+
+            loading, resume = asyncio.Event(), asyncio.Event()
+            real_load = runtime._load_response_context
+
+            async def paused_load(request, user, interaction):
+                loading.set()
+                await resume.wait()
+                ctx_obj = runtime._minimal_response_context(request, user, interaction)
+                ctx_obj.channel_prompt = await runtime._channel_context_for(request)
+                runtime._assemble_response_prompt(ctx_obj)
+                return ctx_obj
+
+            monkeypatch.setattr(runtime, "_load_response_context", paused_load)
+            service.respond = runtime.get_response
+
+            # Re-add Pearl's line and restart a fresh service so session.respond is integration's real respond.
+            service2, ctx2, _ = _started_voice(monkeypatch)
+            service2.mem = memory
+            service2.privacy = deletion
+            service2.respond = runtime.get_response
+            deletion.stages["voice_call_transcript"] = service2.forget_call_lines
+            try:
+                await service2.command(ctx2, "start")
+                session2 = service2.sessions[5]
+                session2.participants.update({1, 2})
+                session2.name_of = lambda uid: {1: "Kit", 2: "Pearl"}.get(uid, "Someone")
+                session2.playback = NS(play=AsyncMock(return_value=True), stop=AsyncMock(),
+                                       vc=NS(is_playing=lambda: False), source=None)
+                session2.synthesize = AsyncMock(return_value=b"audio")
+                ctx2.guild.get_member = lambda uid: NS(
+                    id=uid, display_name={1: "Kit", 2: "Pearl"}.get(uid, "Someone"),
+                    mention=f"<@{uid}>", __str__=lambda self: "member",
+                )
+                await memory.upsert_user(2, "pearl", "Pearl")
+                session2.note_line(2, "My appointment is on Tuesday.")
+                session2.note_line(1, "Scara, what did Pearl just say?")
+                task2 = asyncio.create_task(
+                    session2.answer(1, "Scara, what did Pearl just say?", session2.generation, session2.epochs[1])
+                )
+                await asyncio.wait_for(loading.wait(), 5)
+                assert (await deletion.run(2)).complete
+                assert "appointment" not in session2.call_transcript()
+                resume.set()
+                await asyncio.wait_for(task2, 5)
+                assert len(ai_prompts) == 1
+                assert all("appointment" not in m["content"] for m in ai_prompts[0])
+
+                # Fail closed when rebuilding is not possible (session stopped before provider call).
+                ai_prompts.clear()
+                loading.clear()
+                resume.clear()
+                await memory.upsert_user(2, "pearl", "Pearl")
+                session2.note_line(2, "My appointment is on Wednesday.")
+                session2.note_line(1, "Scara, remind me what Pearl said.")
+                task3 = asyncio.create_task(
+                    session2.answer(1, "Scara, remind me what Pearl said.", session2.generation, session2.epochs[1])
+                )
+                await asyncio.wait_for(loading.wait(), 5)
+                assert (await deletion.run(2)).complete
+                session2.active = False  # rebuilding is now impossible
+                resume.set()
+                await asyncio.wait_for(task3, 5)
+                assert ai_prompts == []
+            finally:
+                monkeypatch.setattr(runtime, "_load_response_context", real_load)
+                await service2.close()
+                await service2.bot.close()
+        finally:
+            await service.close()
+            await service.bot.close()
+
+    asyncio.run(check())
+
+
+def test_speech_recorded_during_deletion_never_survives_into_transcript_or_features(monkeypatch, tmp_path):
+    """ASTRA (2687a99) #2: speech accepted while a deletion is running (after forget_call_lines has run) and
+    transcribed after the deletion completes must not enter call_log, features, or respond."""
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        service, ctx, _ = _started_voice(monkeypatch)
+        memory = _memory(tmp_path)
+        await memory.init()
+        await memory.upsert_user(2, "pearl", "Pearl")
+        after_forget, release_deletion = asyncio.Event(), asyncio.Event()
+
+        async def pause_after_forget(uid):
+            after_forget.set()
+            await release_deletion.wait()
+
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {
+            "memory_local": memory.reset_user_local,
+            "voice_call_transcript": service.forget_call_lines,
+            "late_stage": pause_after_forget,
+        })
+        service.privacy = deletion
+        try:
+            await service.command(ctx, "start")
+            session = service.sessions[5]
+            session.participants.add(2)
+            session.segmenter = NS(users={}, metrics={}, speaking=lambda: set())
+            stt_started, release_stt = asyncio.Event(), asyncio.Event()
+
+            async def slow_stt(pcm, **kwargs):
+                stt_started.set()
+                await release_stt.wait()
+                return pcm.decode()
+
+            session.stt = NS(transcribe=slow_stt)
+            session.feature_router = NS(
+                handle_event=AsyncMock(return_value={}),
+                permit=AsyncMock(return_value=True),
+                revoke=Mock(),
+            )
+            session.respond = AsyncMock(return_value="Fine.")
+            worker = asyncio.create_task(session.transcribe_loop())
+            try:
+                wiping = asyncio.create_task(deletion.run(2))
+                await asyncio.wait_for(after_forget.wait(), 5)
+                assert deletion.deleting(2) and await deletion.is_pending(2)
+
+                _hear(session, 2, "My appointment with Dr. Pearl is on Thursday.")
+                await asyncio.wait_for(stt_started.wait(), 5)
+
+                release_deletion.set()
+                assert (await asyncio.wait_for(wiping, 5)).complete
+                assert not deletion.deleting(2) and not await deletion.is_pending(2)
+
+                release_stt.set()
+                await asyncio.sleep(0.15)
+                assert "Dr. Pearl" not in session.call_transcript()
+                assert all("Dr. Pearl" not in text for _, _, text in session.call_log)
+                session.feature_router.handle_event.assert_not_awaited()
+                session.respond.assert_not_awaited()
+            finally:
+                release_deletion.set()
+                release_stt.set()
+                await _stop(session, worker)
+        finally:
+            await service.close()
+            await service.bot.close()
+
+    asyncio.run(check())
+
+
+def test_spoken_leave_during_deletion_still_makes_him_leave(monkeypatch, tmp_path):
+    """ASTRA (2687a99) #2: a spoken leave command said while a deletion is running must still make him leave."""
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        service, ctx, _ = _started_voice(monkeypatch)
+        memory = _memory(tmp_path)
+        await memory.init()
+        after_forget, release_deletion = asyncio.Event(), asyncio.Event()
+
+        async def pause_after_forget(uid):
+            after_forget.set()
+            await release_deletion.wait()
+
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {
+            "memory_local": memory.reset_user_local,
+            "voice_call_transcript": service.forget_call_lines,
+            "late_stage": pause_after_forget,
+        })
+        service.privacy = deletion
+        try:
+            await service.command(ctx, "start")
+            session = service.sessions[5]
+            session.participants.add(2)
+            session.segmenter = NS(users={}, metrics={}, speaking=lambda: set())
+            session.stt = NS(transcribe=AsyncMock(side_effect=lambda pcm, **kw: pcm.decode()))
+            leave_spy = AsyncMock()
+            session.on_spoken_leave = leave_spy
+            session.feature_router = NS(
+                handle_event=AsyncMock(return_value={}),
+                permit=AsyncMock(return_value=True),
+                revoke=Mock(),
+            )
+            worker = asyncio.create_task(session.transcribe_loop())
+            try:
+                wiping = asyncio.create_task(deletion.run(2))
+                await asyncio.wait_for(after_forget.wait(), 5)
+                assert deletion.deleting(2) and await deletion.is_pending(2)
+
+                _hear(session, 2, "Scaramouche, leave the voice channel.")
+                for _ in range(100):
+                    if session.leave_requested:
+                        break
+                    await asyncio.sleep(0.02)
+                assert session.leave_requested
+                leave_spy.assert_awaited_once_with(2)
+                assert not session.call_log
+                session.feature_router.handle_event.assert_not_awaited()
+            finally:
+                release_deletion.set()
+                await asyncio.gather(wiping, return_exceptions=True)
+                await _stop(session, worker)
+        finally:
+            await service.close()
+            await service.bot.close()
+
+    asyncio.run(check())
+
+
+def test_stt_never_resends_deleted_audio_after_rate_limit(monkeypatch, tmp_path):
+    """ASTRA (2687a99) #3: if the first STT attempt hits 429 and deletion completes before the backup key attempt,
+    the backup key must never resend the deleted audio (including on continuation audio)."""
+    import aiohttp
+
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        service, ctx, _ = _started_voice(monkeypatch)
+        memory = _memory(tmp_path)
+        await memory.init()
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {
+            "memory_local": memory.reset_user_local,
+            "voice_call_transcript": service.forget_call_lines,
+        })
+        service.privacy = deletion
+        requests_made = []
+        first_hit, release_429 = asyncio.Event(), asyncio.Event()
+
+        class FakeResponse:
+            def __init__(self, status):
+                self.status = status
+                self.content = NS(read=AsyncMock(side_effect=[b'{"text":"secret appointment"}', b""]))
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        class FakeClient:
+            def __init__(self, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def post(self, url, headers=None, data=None):
+                auth = (headers or {}).get("Authorization", "")
+                requests_made.append(auth)
+                if len(requests_made) == 1:
+                    first_hit.set()
+
+                    class Paused429(FakeResponse):
+                        async def __aenter__(self):
+                            await release_429.wait()
+                            return self
+
+                    return Paused429(429)
+                return FakeResponse(200)
+
+        monkeypatch.setattr(aiohttp, "ClientSession", FakeClient)
+        try:
+            await service.command(ctx, "start")
+            session = service.sessions[5]
+            session.participants.add(2)
+            session.segmenter = NS(users={}, metrics={}, speaking=lambda: set())
+            session.stt = GroqSTT("key-1", ("key-2",))
+            session.feature_router = NS(
+                handle_event=AsyncMock(return_value={}),
+                permit=AsyncMock(return_value=True),
+                revoke=Mock(),
+            )
+            session.respond = AsyncMock(return_value="Fine.")
+            worker = asyncio.create_task(session.transcribe_loop())
+            try:
+                now = time.monotonic()
+                session.enqueue(Utterance(2, bytes(640), now - 0.3, now))
+                await asyncio.wait_for(first_hit.wait(), 5)
+                assert (await deletion.run(2)).complete
+                release_429.set()
+                await asyncio.sleep(0.15)
+                assert requests_made == ["Bearer key-1"]
+                assert not session.call_log
+                session.feature_router.handle_event.assert_not_awaited()
+                session.respond.assert_not_awaited()
+            finally:
+                release_429.set()
+                await _stop(session, worker)
+        finally:
+            await service.close()
+            await service.bot.close()
+
+    asyncio.run(check())
+
+
+def test_duckduckgo_never_retries_withdrawn_search_on_second_endpoint(monkeypatch, tmp_path):
+    """ASTRA (2687a99) #4: pausing the first DuckDuckGo endpoint while deletion completes and returning 503 must
+    never send the withdrawn query to the second endpoint."""
+    import aiohttp
+
+    import grounded_search
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        grounded_search.clear_search_caches()
+        memory = _memory(tmp_path)
+        await memory.init()
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {"memory_local": memory.reset_user_local})
+        epoch = deletion.write_epoch(7)
+        still = lambda: not deletion.deleting(7) and deletion.write_epoch(7) == epoch
+
+        requested_urls = []
+        first_entered, release_first = asyncio.Event(), asyncio.Event()
+
+        class FakeResponse:
+            def __init__(self, status, body=""):
+                self.status = status
+                self._body = body
+
+            async def text(self, errors="replace"):
+                return self._body
+
+            async def __aenter__(self):
+                if len(requested_urls) == 1:
+                    first_entered.set()
+                    await release_first.wait()
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        class FakeSession:
+            def __init__(self, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def get(self, url, params=None):
+                requested_urls.append(url)
+                return FakeResponse(503 if len(requested_urls) == 1 else 200)
+
+        monkeypatch.setattr(aiohttp, "ClientSession", FakeSession)
+        task = asyncio.create_task(
+            grounded_search.search_with_fallback(
+                "my dentist appointment Tuesday",
+                providers=[grounded_search.DuckDuckGoHTMLProvider()],
+                still=still,
+            )
+        )
+        await asyncio.wait_for(first_entered.wait(), 5)
+        assert (await deletion.run(7)).complete
+        release_first.set()
+        results, provider_name, _ = await asyncio.wait_for(task, 5)
+        assert results == []
+        assert provider_name == "none"
+        assert requested_urls == [grounded_search.DuckDuckGoHTMLProvider.endpoints[0]]
+
+    asyncio.run(check())
+
+
+def test_page_retrieval_stops_after_deletion_during_dns_resolution(monkeypatch, tmp_path):
+    """ASTRA (2687a99) #5a: deletion completing while fetch_public_page resolves DNS must prevent the HTTP request."""
+    import aiohttp
+
+    import grounded_search
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        grounded_search.clear_search_caches()
+        memory = _memory(tmp_path)
+        await memory.init()
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {"memory_local": memory.reset_user_local})
+        epoch = deletion.write_epoch(7)
+        still = lambda: not deletion.deleting(7) and deletion.write_epoch(7) == epoch
+
+        in_dns, release_dns = asyncio.Event(), asyncio.Event()
+        resolve_calls = [0]
+        http_gets = []
+
+        async def slow_resolver(host):
+            resolve_calls[0] += 1
+            # First call is _filter_safe_results; second call is fetch_public_page.
+            if resolve_calls[0] == 2:
+                in_dns.set()
+                await release_dns.wait()
+            return ["93.184.216.34"]
+
+        class FakeProvider:
+            name = "fake"
+
+            async def search(self, query, limit, *, still=None):
+                return [grounded_search.SearchResult(
+                    "Kyoto Clinic", "https://example.com/clinic", "example.com", "Open Tuesday", provider="fake",
+                )]
+
+        class FakeSession:
+            def __init__(self, **kwargs):
+                pass
+
+            def get(self, url, allow_redirects=False):
+                http_gets.append(url)
+                raise AssertionError("HTTP request started after deletion during DNS resolution")
+
+            async def close(self):
+                pass
+
+        monkeypatch.setattr(aiohttp, "ClientSession", FakeSession)
+        task = asyncio.create_task(
+            grounded_search.build_grounding_bundle(
+                "kyoto clinic hours",
+                providers=[FakeProvider()],
+                resolver=slow_resolver,
+                still=still,
+            )
+        )
+        await asyncio.wait_for(in_dns.wait(), 5)
+        assert (await deletion.run(7)).complete
+        release_dns.set()
+        await asyncio.wait_for(task, 5)
+        assert http_gets == []
+
+    asyncio.run(check())
+
+
+def test_page_retrieval_stops_after_deletion_during_redirect(monkeypatch, tmp_path):
+    """ASTRA (2687a99) #5b: deletion completing while a page request returns a redirect must prevent the next hop."""
+    import aiohttp
+
+    import grounded_search
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        grounded_search.clear_search_caches()
+        memory = _memory(tmp_path)
+        await memory.init()
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {"memory_local": memory.reset_user_local})
+        epoch = deletion.write_epoch(7)
+        still = lambda: not deletion.deleting(7) and deletion.write_epoch(7) == epoch
+
+        first_hop, release_hop = asyncio.Event(), asyncio.Event()
+        http_gets = []
+
+        async def fast_resolver(host):
+            return ["93.184.216.34"]
+
+        class FakeProvider:
+            name = "fake"
+
+            async def search(self, query, limit, *, still=None):
+                return [grounded_search.SearchResult(
+                    "Kyoto Clinic", "https://example.com/start", "example.com", "Open Tuesday", provider="fake",
+                )]
+
+        class FakeResponse:
+            def __init__(self, url):
+                self._url = url
+                self.status = 302 if url.endswith("/start") else 200
+                self.headers = (
+                    {"Location": "https://example.com/final"}
+                    if self.status == 302
+                    else {"Content-Type": "text/html"}
+                )
+                self.charset = "utf-8"
+
+            async def __aenter__(self):
+                if self._url.endswith("/start"):
+                    first_hop.set()
+                    await release_hop.wait()
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        class FakeSession:
+            def __init__(self, **kwargs):
+                pass
+
+            def get(self, url, allow_redirects=False):
+                http_gets.append(url)
+                return FakeResponse(url)
+
+            async def close(self):
+                pass
+
+        monkeypatch.setattr(aiohttp, "ClientSession", FakeSession)
+        task = asyncio.create_task(
+            grounded_search.build_grounding_bundle(
+                "kyoto clinic hours",
+                providers=[FakeProvider()],
+                resolver=fast_resolver,
+                still=still,
+            )
+        )
+        await asyncio.wait_for(first_hop.wait(), 5)
+        assert (await deletion.run(7)).complete
+        release_hop.set()
+        await asyncio.wait_for(task, 5)
+        assert http_gets == ["https://example.com/start"]
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("command_text", [
+    "!search my dentist appointment Tuesday",
+    "!solve my dentist appointment Tuesday",
+])
+def test_search_and_solve_commands_respect_original_message_deletion_epoch(runtime, monkeypatch, tmp_path, command_text):
+    """ASTRA (2687a99) #6: through the real Discord command dispatcher, pausing _setup during !search or !solve
+    while a SQLite deletion runs must stop both the search provider and AI provider from receiving the request."""
+    from privacy_deletion import PrivacyDeletionCoordinator
+    from test_audit_fixes import _guild_message
+
+    async def check():
+        memory = _memory(tmp_path)
+        await memory.init()
+        await memory.upsert_user(7, "seven", "Seven")
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {
+            "memory_local": memory.reset_user_local,
+            "memory_shared": memory.reset_user_shared,
+        })
+        deletion.settle_seconds = 0.05
+        monkeypatch.setattr(runtime.bot._connection, "user", NS(id=999, bot=True), raising=False)
+        monkeypatch.setattr(runtime, "mem", memory)
+        monkeypatch.setattr(runtime, "PRIVACY_DELETION", deletion)
+        monkeypatch.setattr(runtime, "VOICE_COMMANDS",
+                            NS(maybe_leave=AsyncMock(return_value=False), maybe_join=AsyncMock(return_value=False)))
+        monkeypatch.setattr(runtime, "_learn_user_state", AsyncMock())
+        monkeypatch.setattr(runtime, "_self_model_policy", lambda: NS(observe=AsyncMock()))
+        monkeypatch.setattr(runtime, "_retrieve_memory_context", AsyncMock(return_value=NS(fragments=[], selected=[])))
+        monkeypatch.setattr(runtime, "_partner_prompt_context", AsyncMock(return_value=""))
+        monkeypatch.setattr(runtime, "_duo_prompt_context", AsyncMock(return_value=""))
+        monkeypatch.setattr(runtime, "_recent_reply_context", AsyncMock(return_value=([], runtime.PatternScopeSamples())))
+        monkeypatch.setattr(runtime.self_store, "context",
+                            AsyncMock(return_value=NS(prompt_fragment=lambda: "", dimensions={})))
+        search_spy = AsyncMock(return_value=NS(
+            sources=(), source_list="", factual_context="", confidence="NONE", current_info_requested=False,
+        ))
+        monkeypatch.setattr(runtime, "_grounded_search_bundle", search_spy)
+        ai_calls = []
+
+        def fake_create(**kwargs):
+            ai_calls.append(kwargs["messages"])
+            return NS(choices=[NS(message=NS(content="Found it."))])
+
+        monkeypatch.setattr(runtime.ai, "_clients", [NS(chat=NS(completions=NS(create=fake_create)))])
+        monkeypatch.setattr(runtime.ai, "_idx", 0)
+        safe_reply_spy = AsyncMock()
+        monkeypatch.setattr(runtime, "safe_reply", safe_reply_spy)
+
+        in_setup, release_setup = asyncio.Event(), asyncio.Event()
+        real_setup = runtime._setup
+
+        async def paused_setup(ctx):
+            in_setup.set()
+            await release_setup.wait()
+            return await real_setup(ctx)
+
+        monkeypatch.setattr(runtime, "_setup", paused_setup)
+
+        msg_id = 9101 if command_text.startswith("!search") else 9102
+        runtime._processed_msgs.discard(msg_id)
+        message = _guild_message(runtime, msg_id, command_text)
+        message.channel.permissions_for = lambda member: NS(
+            view_channel=True, send_messages=True, read_message_history=True,
+        )
+        dispatch_task = asyncio.create_task(runtime._dispatch_message(message))
+        await asyncio.wait_for(in_setup.wait(), 5)
+        await deletion.run(7)
+        release_setup.set()
+        await asyncio.wait_for(dispatch_task, 5)
+        await _until_finished(deletion, 7)
+
+        search_spy.assert_not_awaited()
+        assert ai_calls == []
+        safe_reply_spy.assert_not_awaited()
+        assert _rows_about((memory.db_path, memory.shared_db_path), 7) == {}
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("command_text", [
+    "!lore my secret calendar note",
+    "!dm my secret calendar note",
+    "!both my secret calendar note",
+])
+def test_other_get_response_commands_respect_original_message_deletion_epoch(runtime, monkeypatch, tmp_path, command_text):
+    """ASTRA (2687a99) #6 sweep: other commands that await before calling get_response must also carry the
+    original epoch and skip provider calls, delivery, and saves after deletion."""
+    from privacy_deletion import PrivacyDeletionCoordinator
+    from test_audit_fixes import _guild_message
+
+    async def check():
+        memory = _memory(tmp_path)
+        await memory.init()
+        await memory.upsert_user(7, "seven", "Seven")
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {
+            "memory_local": memory.reset_user_local,
+            "memory_shared": memory.reset_user_shared,
+        })
+        deletion.settle_seconds = 0.05
+        monkeypatch.setattr(runtime.bot._connection, "user", NS(id=999, bot=True), raising=False)
+        monkeypatch.setattr(runtime, "mem", memory)
+        monkeypatch.setattr(runtime, "PRIVACY_DELETION", deletion)
+        monkeypatch.setattr(runtime, "VOICE_COMMANDS",
+                            NS(maybe_leave=AsyncMock(return_value=False), maybe_join=AsyncMock(return_value=False)))
+        monkeypatch.setattr(runtime, "_learn_user_state", AsyncMock())
+        monkeypatch.setattr(runtime, "_self_model_policy", lambda: NS(observe=AsyncMock()))
+        monkeypatch.setattr(runtime, "_retrieve_memory_context", AsyncMock(return_value=NS(fragments=[], selected=[])))
+        monkeypatch.setattr(runtime, "_partner_prompt_context", AsyncMock(return_value=""))
+        monkeypatch.setattr(runtime, "_duo_prompt_context", AsyncMock(return_value=""))
+        monkeypatch.setattr(runtime, "_recent_reply_context", AsyncMock(return_value=([], runtime.PatternScopeSamples())))
+        monkeypatch.setattr(runtime.self_store, "context",
+                            AsyncMock(return_value=NS(prompt_fragment=lambda: "", dimensions={})))
+        ai_calls = []
+
+        def fake_create(**kwargs):
+            ai_calls.append(kwargs["messages"])
+            return NS(choices=[NS(message=NS(content="Fine."))])
+
+        monkeypatch.setattr(runtime.ai, "_clients", [NS(chat=NS(completions=NS(create=fake_create)))])
+        monkeypatch.setattr(runtime.ai, "_idx", 0)
+        safe_reply_spy = AsyncMock()
+        monkeypatch.setattr(runtime, "safe_reply", safe_reply_spy)
+
+        in_setup, release_setup = asyncio.Event(), asyncio.Event()
+        real_setup = runtime._setup
+
+        async def paused_setup(ctx):
+            in_setup.set()
+            await release_setup.wait()
+            return await real_setup(ctx)
+
+        monkeypatch.setattr(runtime, "_setup", paused_setup)
+        msg_id = 9110 + len(command_text)
+        runtime._processed_msgs.discard(msg_id)
+        message = _guild_message(runtime, msg_id, command_text)
+        message.author.send = AsyncMock()
+        message.add_reaction = AsyncMock()
+        message.channel.permissions_for = lambda member: NS(
+            view_channel=True, send_messages=True, read_message_history=True,
+        )
+        dispatch_task = asyncio.create_task(runtime._dispatch_message(message))
+        await asyncio.wait_for(in_setup.wait(), 5)
+        await deletion.run(7)
+        release_setup.set()
+        await asyncio.wait_for(dispatch_task, 5)
+        await _until_finished(deletion, 7)
+
+        assert ai_calls == []
+        safe_reply_spy.assert_not_awaited()
+        message.author.send.assert_not_awaited()
+        assert _rows_about((memory.db_path, memory.shared_db_path), 7) == {}
+
+    asyncio.run(check())
+
+
+def test_relationship_summary_never_sends_withdrawn_history_to_ai(runtime, monkeypatch, tmp_path):
+    """ASTRA (2687a99) #7: pausing recent-reply loading (or recent-message loading) during relationship summary
+    generation while deletion starts must prevent withdrawn history from reaching the AI or being saved."""
+    from interaction_policy import InteractionContext
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        memory = _memory(tmp_path)
+        await memory.init()
+        await memory.track_channel(44, 30)
+        await memory.upsert_user(7, "seven", "Seven")
+        await memory.add_message(7, 44, "user", "my calendar had a dentist visit on Friday")
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {
+            "memory_local": memory.reset_user_local,
+            "memory_shared": memory.reset_user_shared,
+        })
+        monkeypatch.setattr(runtime, "mem", memory)
+        monkeypatch.setattr(runtime, "PRIVACY_DELETION", deletion)
+        monkeypatch.setattr(runtime, "_public_channel_ids", lambda member_id=None: {44})
+        monkeypatch.setattr(memory, "needs_summary", AsyncMock(return_value=True))
+        monkeypatch.setattr(memory, "claim_anniversary", AsyncMock(return_value=0))
+        monkeypatch.setattr(memory, "should_greet", AsyncMock(return_value=False))
+
+        ai_prompts = []
+
+        def fake_create(**kwargs):
+            ai_prompts.append(kwargs["messages"])
+            return NS(choices=[NS(message=NS(
+                content="They mentioned a dentist visit on Friday and keep coming back to talk."
+            ))])
+
+        monkeypatch.setattr(runtime.ai, "_clients", [NS(chat=NS(completions=NS(create=fake_create)))])
+        monkeypatch.setattr(runtime.ai, "_idx", 0)
+        save_summary_spy = AsyncMock(wraps=memory.save_summary)
+        monkeypatch.setattr(memory, "save_summary", save_summary_spy)
+
+        paused, resume = asyncio.Event(), asyncio.Event()
+
+        async def slow_samples():
+            paused.set()
+            await resume.wait()
+            return []
+
+        monkeypatch.setattr(runtime, "_recent_reply_samples", slow_samples)
+        interaction = InteractionContext(user_id=7, channel_id=44)
+        interaction.privacy_epoch = deletion.write_epoch(7)
+        message = NS(
+            id=501,
+            author=NS(id=7, display_name="Seven", mention="<@7>"),
+            channel=NS(id=44, send=AsyncMock()),
+            guild=NS(id=30),
+        )
+        prepared = NS(
+            user_id=7, channel_id=44, message_count=30, milestone=0, romance=False,
+            user={"affection": 10, "mood": 0}, content="hello",
+        )
+
+        # Case 1: paused inside qai._recent_reply_samples during summary generation.
+        task = asyncio.create_task(runtime._handle_pre_response_ownership(message, interaction, prepared))
+        await asyncio.wait_for(paused.wait(), 5)
+        assert (await deletion.run(7)).complete
+        resume.set()
+        await asyncio.wait_for(task, 5)
+
+        assert ai_prompts == []
+        save_summary_spy.assert_not_awaited()
+        assert _rows_about((memory.db_path, memory.shared_db_path), 7) == {}
+
+        # Case 2: paused inside mem.get_recent_messages during summary generation.
+        await memory.upsert_user(7, "seven", "Seven")
+        await memory.add_message(7, 44, "user", "my calendar had a dentist visit on Friday")
+        paused2, resume2 = asyncio.Event(), asyncio.Event()
+        real_recent = memory.get_recent_messages
+
+        async def slow_recent(*args, **kwargs):
+            rows = await real_recent(*args, **kwargs)
+            paused2.set()
+            await resume2.wait()
+            return rows
+
+        monkeypatch.setattr(memory, "get_recent_messages", slow_recent)
+        monkeypatch.setattr(runtime, "_recent_reply_samples", AsyncMock(return_value=[]))
+        interaction2 = InteractionContext(user_id=7, channel_id=44)
+        interaction2.privacy_epoch = deletion.write_epoch(7)
+        task2 = asyncio.create_task(runtime._handle_pre_response_ownership(message, interaction2, prepared))
+        await asyncio.wait_for(paused2.wait(), 5)
+        assert (await deletion.run(7)).complete
+        resume2.set()
+        await asyncio.wait_for(task2, 5)
+
+        assert ai_prompts == []
+        save_summary_spy.assert_not_awaited()
+        assert _rows_about((memory.db_path, memory.shared_db_path), 7) == {}
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("kind", ["milestone", "greeting"])
+def test_milestone_and_greeting_never_call_ai_after_deletion(runtime, monkeypatch, tmp_path, kind):
+    """ASTRA (2687a99) #7: milestone and greeting qai calls must also carry still and skip AI, send, and writes
+    once deletion starts."""
+    from datetime import datetime
+    from interaction_policy import InteractionContext
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        memory = _memory(tmp_path)
+        await memory.init()
+        await memory.upsert_user(7, "seven", "Seven")
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {
+            "memory_local": memory.reset_user_local,
+            "memory_shared": memory.reset_user_shared,
+        })
+        monkeypatch.setattr(runtime, "mem", memory)
+        monkeypatch.setattr(runtime, "PRIVACY_DELETION", deletion)
+        monkeypatch.setattr(memory, "claim_anniversary", AsyncMock(return_value=0))
+        monkeypatch.setattr(memory, "should_greet", AsyncMock(return_value=(kind == "greeting")))
+        monkeypatch.setattr(memory, "needs_summary", AsyncMock(return_value=False))
+        mark_greeted_spy = AsyncMock(wraps=memory.mark_greeted)
+        monkeypatch.setattr(memory, "mark_greeted", mark_greeted_spy)
+        monkeypatch.setattr(runtime, "datetime", NS(now=lambda: datetime(2026, 12, 8, 8, 0, 0)))
+
+        ai_prompts = []
+
+        def fake_create(**kwargs):
+            ai_prompts.append(kwargs["messages"])
+            return NS(choices=[NS(message=NS(content="Don't flatter yourself."))])
+
+        monkeypatch.setattr(runtime.ai, "_clients", [NS(chat=NS(completions=NS(create=fake_create)))])
+        monkeypatch.setattr(runtime.ai, "_idx", 0)
+
+        paused, resume = asyncio.Event(), asyncio.Event()
+
+        async def slow_samples():
+            paused.set()
+            await resume.wait()
+            return []
+
+        monkeypatch.setattr(runtime, "_recent_reply_samples", slow_samples)
+        interaction = InteractionContext(user_id=7, channel_id=44)
+        interaction.privacy_epoch = deletion.write_epoch(7)
+        message = NS(
+            id=502,
+            author=NS(id=7, display_name="Seven", mention="<@7>"),
+            channel=NS(id=44, send=AsyncMock()),
+            guild=NS(id=30),
+        )
+        prepared = NS(
+            user_id=7, channel_id=44, message_count=100,
+            milestone=100 if kind == "milestone" else 0,
+            romance=(kind == "greeting"),
+            user={"affection": 10, "mood": 0}, content="hello",
+        )
+
+        task = asyncio.create_task(runtime._handle_pre_response_ownership(message, interaction, prepared))
+        await asyncio.wait_for(paused.wait(), 5)
+        assert (await deletion.run(7)).complete
+        resume.set()
+        await asyncio.wait_for(task, 5)
+
+        assert ai_prompts == []
+        message.channel.send.assert_not_awaited()
+        mark_greeted_spy.assert_not_awaited()
+        assert _rows_about((memory.db_path, memory.shared_db_path), 7) == {}
+
+    asyncio.run(check())
+
+
+def test_topic_forget_prevents_delayed_feature_from_restoring_mockingbird_cache(monkeypatch, tmp_path):
+    """ASTRA (2687a99) #8: pausing feature processing during social-memory retrieval while !forget <topic>'s
+    cleanup runs must prevent the delayed feature from restoring Mockingbird's cache."""
+    from privacy_deletion import PrivacyDeletionCoordinator
+    from voice_conversation.features import AdvancedVC
+    from voice_conversation.social_store import PREFERENCES
+
+    async def check():
+        service, ctx, _ = _started_voice(monkeypatch)
+        memory = _memory(tmp_path)
+        await memory.init()
+        await memory.upsert_user(2, "pearl", "Pearl")
+        service.mem = memory
+        cfg = {
+            "guilds": {
+                "5": {
+                    "enabled": True,
+                    "allowed_voice_channels": [10],
+                    "allowed_game_channels": [20],
+                    "features": {
+                        k: True for k in ("mockingbird", "duo", "interrogate", "escape", "soundboard", "awareness")
+                    },
+                }
+            }
+        }
+        features = AdvancedVC(service, cfg)
+        await features.store.init()
+        service.features = features
+        for key in PREFERENCES:
+            await features.store.preference(2, key, True)
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {
+            "voice_social": features.forget_user,
+            "voice_call_transcript": service.forget_call_lines,
+        })
+        service.privacy = deletion
+        try:
+            await service.command(ctx, "start")
+            session = service.sessions[5]
+            session.participants.add(2)
+            router = session.feature_router
+            router.mock_mode = "PARTY"
+
+            real_recall = features.store.recall
+            paused, release = asyncio.Event(), asyncio.Event()
+
+            async def slow_recall(uid, gid):
+                paused.set()
+                await release.wait()
+                return await real_recall(uid, gid)
+
+            features.store.recall = slow_recall
+            epoch_before = session.epochs[2]
+            task = asyncio.create_task(
+                session.feature_event("utterance_completed", 2, "Guys, maybe we should fight the boss first.")
+            )
+            await asyncio.wait_for(paused.wait(), 5)
+
+            # Exact cleanup used by !forget <topic> (note: does NOT bump PRIVACY_DELETION.write_epoch).
+            await features.forget_user(2)
+            await service.forget_call_lines(2)
+            assert 2 not in router.last
+            assert session.epochs[2] > epoch_before
+
+            release.set()
+            await asyncio.wait_for(task, 5)
+            assert 2 not in router.last
+            # Even if they later re-enable party preferences, the forgotten line is gone and cannot be parodied.
+            for key in PREFERENCES:
+                await features.store.preference(2, key, True)
+            assert await router.mock(2) == ""
+        finally:
+            await service.close()
+            await service.bot.close()
+
+    asyncio.run(check())
+
+
+def test_consent_revocation_prevents_delayed_feature_from_restoring_mockingbird_cache(monkeypatch, tmp_path):
+    """ASTRA (2687a99) #8: consent revocation (even followed by re-consent) while feature processing is paused
+    must prevent the earlier utterance from restoring Mockingbird's cache."""
+    from privacy_deletion import PrivacyDeletionCoordinator
+    from voice_conversation.features import AdvancedVC
+    from voice_conversation.social_store import PREFERENCES
+
+    async def check():
+        service, ctx, _ = _started_voice(monkeypatch)
+        memory = _memory(tmp_path)
+        await memory.init()
+        await memory.upsert_user(2, "pearl", "Pearl")
+        service.mem = memory
+        cfg = {
+            "guilds": {
+                "5": {
+                    "enabled": True,
+                    "allowed_voice_channels": [10],
+                    "allowed_game_channels": [20],
+                    "features": {
+                        k: True for k in ("mockingbird", "duo", "interrogate", "escape", "soundboard", "awareness")
+                    },
+                }
+            }
+        }
+        features = AdvancedVC(service, cfg)
+        await features.store.init()
+        service.features = features
+        for key in PREFERENCES:
+            await features.store.preference(2, key, True)
+        service.privacy = PrivacyDeletionCoordinator(memory.db_path, {})
+        try:
+            await service.command(ctx, "start")
+            session = service.sessions[5]
+            session.participants.add(2)
+            router = session.feature_router
+            router.mock_mode = "PARTY"
+
+            real_recall = features.store.recall
+            paused, release = asyncio.Event(), asyncio.Event()
+
+            async def slow_recall(uid, gid):
+                paused.set()
+                await release.wait()
+                return await real_recall(uid, gid)
+
+            features.store.recall = slow_recall
+            epoch_before = session.epochs[2]
+            task = asyncio.create_task(
+                session.feature_event("utterance_completed", 2, "Guys, maybe we should fight the boss first.")
+            )
+            await asyncio.wait_for(paused.wait(), 5)
+
+            session.consent(2, False)
+            assert 2 not in router.last
+            assert session.epochs[2] > epoch_before
+            # Even if they rejoin/re-consent before recall resumes, the pre-revocation utterance must not restore cache.
+            session.consent(2, True)
+
+            release.set()
+            await asyncio.wait_for(task, 5)
+            assert 2 not in router.last
+            assert await router.mock(2) == ""
+        finally:
+            await service.close()
+            await service.bot.close()
+
+    asyncio.run(check())
+
+
+# ── Follow-up audit around the 2687a99 fixes ─────────────────────────────────
+def test_media_handlers_never_send_withdrawn_image_or_video_to_vision_ai(runtime, monkeypatch, tmp_path):
+    """Audit gap: _handle_image_media and _handle_video_media awaited attachment downloads / frame extraction
+    and then sent user media and captions to external vision AI providers and Discord after deletion."""
+    from interaction_policy import InteractionContext
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        memory = _memory(tmp_path)
+        await memory.init()
+        await memory.upsert_user(7, "seven", "Seven")
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {
+            "memory_local": memory.reset_user_local,
+            "memory_shared": memory.reset_user_shared,
+        })
+        monkeypatch.setattr(runtime, "mem", memory)
+        monkeypatch.setattr(runtime, "PRIVACY_DELETION", deletion)
+        monkeypatch.setattr(runtime, "maybe_react", AsyncMock())
+
+        primary_vision = Mock(return_value="I see your calendar.")
+        monkeypatch.setattr(runtime, "ask_character_bot", primary_vision)
+        groq_calls = []
+
+        def fake_create(**kwargs):
+            groq_calls.append(kwargs["messages"])
+            return NS(choices=[NS(message=NS(content="I see your video."))])
+
+        monkeypatch.setattr(runtime.ai, "_clients", [NS(chat=NS(completions=NS(create=fake_create)))])
+        monkeypatch.setattr(runtime.ai, "_idx", 0)
+
+        # Case 1: image download paused while deletion completes -> neither vision provider nor reply runs.
+        in_read, release_read = asyncio.Event(), asyncio.Event()
+
+        async def slow_read(use_cached=True):
+            in_read.set()
+            await release_read.wait()
+            return b"\x89PNG\r\n\x1a\nfake"
+
+        image = NS(size=16, content_type="image/png", filename="calendar.png", read=slow_read)
+        message = NS(
+            id=601,
+            author=NS(id=7, display_name="Seven", mention="<@7>"),
+            channel=NS(id=44, send=AsyncMock()),
+            guild=NS(id=30),
+            attachments=[image],
+            reply=AsyncMock(),
+        )
+        prepared = NS(
+            user_id=7, channel_id=44, user={"mood": 0}, content="my dentist appointment",
+            is_owner=False, is_dm=False, romance=False, reference_message=None,
+        )
+        interaction = InteractionContext(user_id=7, channel_id=44)
+        interaction.privacy_epoch = deletion.write_epoch(7)
+
+        task = asyncio.create_task(runtime._handle_image_media(message, interaction, prepared, image))
+        await asyncio.wait_for(in_read.wait(), 5)
+        assert (await deletion.run(7)).complete
+        release_read.set()
+        await asyncio.wait_for(task, 5)
+
+        primary_vision.assert_not_called()
+        assert groq_calls == []
+        message.reply.assert_not_awaited()
+
+        # Case 2: video download paused while deletion completes -> vision AI and reply never run.
+        in_read.clear()
+        release_read.clear()
+        monkeypatch.setattr(runtime, "_extract_frames_blocking", lambda data, n: [(b"jpg", "image/jpeg")])
+        video = NS(size=16, content_type="video/mp4", filename="clip.mp4", read=slow_read)
+        message2 = NS(
+            id=602,
+            author=NS(id=7, display_name="Seven", mention="<@7>"),
+            channel=NS(id=44, send=AsyncMock()),
+            guild=NS(id=30),
+            attachments=[video],
+            reply=AsyncMock(),
+        )
+        interaction2 = InteractionContext(user_id=7, channel_id=44)
+        interaction2.privacy_epoch = deletion.write_epoch(7)
+        task2 = asyncio.create_task(runtime._handle_video_media(message2, interaction2, prepared, video))
+        await asyncio.wait_for(in_read.wait(), 5)
+        assert (await deletion.run(7)).complete
+        release_read.set()
+        await asyncio.wait_for(task2, 5)
+
+        assert groq_calls == []
+        assert message2.reply.await_count == 1  # only the initial "watching" ack before download
+
+    asyncio.run(check())
+
+
+def test_special_trigger_qai_and_mood_update_respect_deletion(runtime, monkeypatch, tmp_path):
+    """Audit gap: _handle_special_trigger called qai without still and wrote mood without PRIVACY_DELETION.writes."""
+    from interaction_policy import InteractionContext
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        memory = _memory(tmp_path)
+        await memory.init()
+        await memory.upsert_user(7, "seven", "Seven")
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {
+            "memory_local": memory.reset_user_local,
+            "memory_shared": memory.reset_user_shared,
+        })
+        monkeypatch.setattr(runtime, "mem", memory)
+        monkeypatch.setattr(runtime, "PRIVACY_DELETION", deletion)
+        ai_calls = []
+
+        def fake_create(**kwargs):
+            ai_calls.append(kwargs["messages"])
+            return NS(choices=[NS(message=NS(content="Ridiculous."))])
+
+        monkeypatch.setattr(runtime.ai, "_clients", [NS(chat=NS(completions=NS(create=fake_create)))])
+        monkeypatch.setattr(runtime.ai, "_idx", 0)
+        paused, resume = asyncio.Event(), asyncio.Event()
+
+        async def slow_samples():
+            paused.set()
+            await resume.wait()
+            return []
+
+        monkeypatch.setattr(runtime, "_recent_reply_samples", slow_samples)
+        interaction = InteractionContext(user_id=7, channel_id=44)
+        interaction.privacy_epoch = deletion.write_epoch(7)
+        message = NS(
+            id=603,
+            author=NS(id=7, display_name="Seven", mention="<@7>"),
+            channel=NS(id=44, send=AsyncMock()),
+            guild=NS(id=30),
+            reply=AsyncMock(),
+        )
+        prepared = NS(
+            user_id=7, channel_id=44, user={"mood": 0}, content="I prefer a better bot",
+            romance=True,
+        )
+        task = asyncio.create_task(runtime._handle_special_trigger(message, interaction, prepared))
+        await asyncio.wait_for(paused.wait(), 5)
+        assert (await deletion.run(7)).complete
+        resume.set()
+        await asyncio.wait_for(task, 5)
+
+        assert ai_calls == []
+        message.reply.assert_not_awaited()
+        assert _rows_about((memory.db_path, memory.shared_db_path), 7) == {}
+
+    asyncio.run(check())
+
+
+def test_voice_remember_never_writes_spoken_line_after_completed_deletion(monkeypatch, tmp_path):
+    """Audit gap: VoiceConversation.remember called privacy.writes(uid) without the answer's epoch and did not
+    recheck after awaiting is_pending(uid), so a deletion completing during remember/is_pending could still save
+    [voice spoken] memory afterwards."""
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        service, ctx, _ = _started_voice(monkeypatch)
+        memory = _memory(tmp_path)
+        await memory.init()
+        await memory.upsert_user(2, "pearl", "Pearl")
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {
+            "memory_local": memory.reset_user_local,
+            "memory_shared": memory.reset_user_shared,
+            "voice_call_transcript": service.forget_call_lines,
+        })
+        deletion.settle_seconds = 0.05
+        service.privacy = deletion
+        try:
+            await service.command(ctx, "start")
+            service.mem = memory
+            session = service.sessions[5]
+            session.participants.add(2)
+
+            add_spy = AsyncMock(wraps=memory.add_message)
+            memory.add_message = add_spy
+            in_pending, release_pending = asyncio.Event(), asyncio.Event()
+            real_is_pending = deletion.is_pending
+
+            async def slow_is_pending(uid):
+                res = await real_is_pending(uid)
+                in_pending.set()
+                await release_pending.wait()
+                return res
+
+            deletion.is_pending = slow_is_pending
+            task = asyncio.create_task(session.remember(2, "Your Tuesday appointment is noted."))
+            await asyncio.wait_for(in_pending.wait(), 5)
+            await deletion.run(2)
+            release_pending.set()
+            await asyncio.wait_for(task, 5)
+            await _until_finished(deletion, 2)
+            add_spy.assert_not_awaited()
+            assert _rows_about((memory.db_path, memory.shared_db_path), 2) == {}
+        finally:
+            await service.close()
+            await service.bot.close()
+
+    asyncio.run(check())
+
+
+# ── Supervisor review of round-3 fixes ───────────────────────────────────────
+def test_forget_lines_purges_transcript_snapshots_of_deleted_speech(monkeypatch, tmp_path):
+    """Review #1: forget_lines / forget_speaker must purge _transcript_snapshots so deleted words never remain
+    in RAM (neither as keys nor in answering tuples)."""
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        service, ctx, _ = _started_voice(monkeypatch)
+        memory = _memory(tmp_path)
+        await memory.init()
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {
+            "voice_call_transcript": service.forget_call_lines,
+        })
+        service.privacy = deletion
+        try:
+            await service.command(ctx, "start")
+            session = service.sessions[5]
+            session.participants.update({1, 2})
+            session.name_of = lambda uid: {1: "Kit", 2: "Pearl"}.get(uid, "Someone")
+            session.note_line(2, "My secret appointment is on Tuesday.")
+            session.note_line(1, "Did Pearl say anything?")
+            # Snapshot where Pearl is a contributor and snapshot where Pearl is the answering speaker.
+            t1, _ = session.call_transcript_snapshot(answering=(1, "Did Pearl say anything?"))
+            t2, _ = session.call_transcript_snapshot(answering=(2, "My secret appointment is on Tuesday."))
+            assert "appointment" in t1 and t2
+            assert session._transcript_snapshots
+
+            assert (await deletion.run(2)).complete
+            for key, (contributors, answering) in session._transcript_snapshots.items():
+                assert "appointment" not in key
+                assert 2 not in contributors
+                if answering:
+                    assert answering[0] != 2
+                    assert "appointment" not in (answering[1] or "")
+        finally:
+            await service.close()
+            await service.bot.close()
+
+    asyncio.run(check())
+
+
+def test_make_reply_rebuilds_stale_transcript_after_snapshot_miss_during_upsert_user(monkeypatch, tmp_path):
+    """Review #1: when Pearl's deletion completes while make_reply awaits upsert_user (purging or evicting the
+    snapshot), make_reply must rebuild from the current call log and never pass the stale transcript unguarded,
+    and must fail closed if the session stopped or the speaker left."""
+    from privacy_deletion import PrivacyDeletionCoordinator
+
+    async def check():
+        service, ctx, _ = _started_voice(monkeypatch)
+        memory = _memory(tmp_path)
+        await memory.init()
+        await memory.upsert_user(1, "kit", "Kit")
+        await memory.upsert_user(2, "pearl", "Pearl")
+        service.mem = memory
+        deletion = PrivacyDeletionCoordinator(memory.db_path, {
+            "memory_local": memory.reset_user_local,
+            "voice_call_transcript": service.forget_call_lines,
+        })
+        deletion.settle_seconds = 0.05
+        service.privacy = deletion
+        received = []
+
+        async def fake_respond(*args, **kwargs):
+            received.append(kwargs)
+            return "Fine."
+
+        service.respond = fake_respond
+        try:
+            await service.command(ctx, "start")
+            session = service.sessions[5]
+            session.participants.update({1, 2})
+            session.name_of = lambda uid: {1: "Kit", 2: "Pearl"}.get(uid, "Someone")
+            ctx.guild.get_member = lambda uid: NS(
+                id=uid, display_name={1: "Kit", 2: "Pearl"}.get(uid, "Someone"),
+                mention=f"<@{uid}>", __str__=lambda self: "member",
+            )
+            session.note_line(2, "My secret appointment is on Tuesday.")
+            session.note_line(1, "Scara, what did Pearl just say?")
+            transcript, _ = session.call_transcript_snapshot(answering=(1, "Scara, what did Pearl just say?"))
+            extra = f"Voice conversation: spoken dialogue only. VOICE_LENGTH:short\n{transcript}\n "
+
+            in_upsert, release_upsert = asyncio.Event(), asyncio.Event()
+            real_upsert = memory.upsert_user
+
+            async def paused_upsert(uid, *args, **kwargs):
+                if uid == 1:
+                    in_upsert.set()
+                    await release_upsert.wait()
+                return await real_upsert(uid, *args, **kwargs)
+
+            memory.upsert_user = paused_upsert
+
+            # Case 1: Pearl's deletion completes while make_reply awaits upsert_user and snapshot is absent/purged.
+            task = asyncio.create_task(session.respond(1, "Scara, what did Pearl just say?", extra))
+            await asyncio.wait_for(in_upsert.wait(), 5)
+            assert (await deletion.run(2)).complete
+            session._transcript_snapshots.clear()  # also simulates eviction/purge
+            release_upsert.set()
+            await asyncio.wait_for(task, 5)
+            assert len(received) == 1
+            assert "appointment" not in received[0]["voice_call"]["transcript"]
+            assert "transcript_guard" in received[0]
+
+            # Case 2: session stops while make_reply awaits upsert_user -> fail closed, generator never called.
+            received.clear()
+            in_upsert.clear()
+            release_upsert.clear()
+            task2 = asyncio.create_task(session.respond(1, "Scara, what did Pearl just say?", extra))
+            await asyncio.wait_for(in_upsert.wait(), 5)
+            session.active = False
+            release_upsert.set()
+            reply = await asyncio.wait_for(task2, 5)
+            assert reply == ""
+            assert received == []
+        finally:
+            await service.close()
+            await service.bot.close()
+
+    asyncio.run(check())
+
+
+def test_privacy_callbacks_are_never_silently_dropped_by_wrappers(tmp_path):
+    """Review #2: production code must not use _accepts_kwarg to silently drop still=/privacy_epoch= when
+    signature introspection fails or a wrapper hides the parameter."""
+    import grounded_search
+
+    assert not hasattr(session_module, "_accepts_kwarg")
+    assert not hasattr(grounded_search, "_accepts_kwarg")
+
+    async def check():
+        grounded_search.clear_search_caches()
+
+        # Wrapper whose inspect.signature raises ValueError (like C/builtin/opaque callables).
+        class OpaqueSTT:
+            def __init__(self):
+                self.seen_still = []
+
+            async def __call__(self, pcm, *, still=None):
+                self.seen_still.append(still)
+                return ""
+
+            @property
+            def __signature__(self):
+                raise ValueError("no signature")
+
+        stt_fn = OpaqueSTT()
+        s = make_session(stt=NS(transcribe=stt_fn))
+        s.active = True
+        now = time.monotonic()
+        s.enqueue(Utterance(1, b"hello", now - 0.3, now))
+        worker = asyncio.create_task(s.transcribe_loop())
+        try:
+            for _ in range(50):
+                if stt_fn.seen_still:
+                    break
+                await asyncio.sleep(0.02)
+            assert len(stt_fn.seen_still) == 1 and callable(stt_fn.seen_still[0])
+        finally:
+            await _stop(s, worker)
+
+        # Same for search provider wrapped so signature introspection fails.
+        class OpaqueSearch:
+            def __init__(self):
+                self.seen_still = []
+
+            async def __call__(self, query, limit, *, still=None):
+                self.seen_still.append(still)
+                return []
+
+            @property
+            def __signature__(self):
+                raise ValueError("no signature")
+
+        search_fn = OpaqueSearch()
+        provider = NS(name="opaque", search=search_fn)
+        sentinel = lambda: True
+        await grounded_search.search_with_fallback("kyoto weather", providers=[provider], still=sentinel)
+        assert search_fn.seen_still == [sentinel]
+
+    asyncio.run(check())
+
+
+def test_restored_slash_calls_delivered_once_and_does_not_retry_on_internal_type_error(monkeypatch):
+    """Review #3: RestoredSlash.invoke must call self.delivered once with privacy_epoch=epoch and must not
+    catch an internal TypeError and call self.delivered a second time."""
+    from discord.ext import commands
+    from privacy_deletion import PrivacyDeletionCoordinator
+    from restored_slash import RestoredSlash
+
+    async def check():
+        deletion = PrivacyDeletionCoordinator(":memory:", {})
+        delivered_calls = []
+
+        async def buggy_delivered(uid, answer, privacy_epoch=None):
+            delivered_calls.append((uid, answer, privacy_epoch))
+            raise TypeError("internal error after write")
+
+        sent = AsyncMock()
+        monkeypatch.setattr(commands.Context, "from_interaction", AsyncMock(return_value=NS(send=sent)))
+        slash = RestoredSlash(
+            bot=NS(),
+            mem=NS(is_muted=AsyncMock(return_value=False)),
+            privacy=deletion,
+            secret=lambda text: False,
+            archive=None,
+            setup=AsyncMock(return_value={"mood": 0}),
+            respond=AsyncMock(return_value="Fine."),
+            delivered=buggy_delivered,
+        )
+        interaction = NS(
+            user=NS(id=7, bot=False, display_name="Seven", mention="<@7>"),
+            channel=NS(permissions_for=lambda u: NS(view_channel=True)),
+            channel_id=44,
+            guild=None,
+            guild_id=None,
+            response=NS(defer=AsyncMock()),
+            followup=NS(send=AsyncMock()),
+        )
+        epoch = deletion.write_epoch(7)
+        await slash.invoke(interaction, "scaramouche", "hello")
+        assert delivered_calls == [(7, "Fine.", epoch)]
 
     asyncio.run(check())

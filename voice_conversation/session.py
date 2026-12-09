@@ -411,6 +411,8 @@ class Session:
         # What was said aloud in the call lately, by everyone in it and by him: (time, uid or None for him, text).
         # His replies only saw his one-on-one history with the speaker, so in a group call he lost track.
         self.call_log = deque(maxlen=14)
+        self._call_meta = deque(maxlen=14)
+        self._transcript_snapshots = {}
         # A newcomer he greeted may answer for a short while without the person he was talking with losing the
         # conversation: uid -> until when their lines count as addressed to him.
         self.welcome_until = {}
@@ -487,38 +489,92 @@ class Session:
             None,
         )
 
-    async def feature_event(self, kind, uid=0, text="", data=None, *, privacy_epoch=None):
+    def _privacy_epoch_of(self, uid):
+        privacy = self._privacy()
+        if privacy is not None:
+            return privacy.write_epoch(uid)
+        if self.privacy_epoch is not None:
+            return self.privacy_epoch(uid)
+        return None
+
+    def _contributor_snapshot(self, uids):
+        return {
+            cid: (self.epochs[cid], self._privacy_epoch_of(cid))
+            for cid in uids
+            if cid is not None
+        }
+
+    def _contributors_current(self, snapshot):
+        if not snapshot:
+            return True
+        privacy = self._privacy()
+        for cid, (spk_epoch, p_epoch) in snapshot.items():
+            if self.epochs[cid] != spk_epoch:
+                return False
+            if privacy is not None:
+                if privacy.deleting(cid) or privacy.write_epoch(cid) != p_epoch:
+                    return False
+            elif p_epoch is not None and self.privacy_epoch is not None:
+                if self.privacy_epoch(cid) != p_epoch:
+                    return False
+        return True
+
+    async def _transcribe_pcm(self, pcm, still):
+        if still is not None and not still():
+            return ""
+        return await self.stt.transcribe(pcm, still=still)
+
+    async def feature_event(self, kind, uid=0, text="", data=None, *, privacy_epoch=None, still=None):
         if not self.feature_router:
             return {}
         from .personality import VoiceEvent
 
         event = VoiceEvent(kind, uid, text, data)
         privacy = self._privacy()
-        if privacy is not None and uid and kind in {"utterance_completed", "bot_spoken", "user_left"}:
-            epoch = privacy.write_epoch(uid) if privacy_epoch is None else privacy_epoch
+        handle = self.feature_router.handle_event
+        if uid and kind in {"utterance_completed", "bot_spoken", "user_left"}:
+            spk_epoch = self.epochs[uid]
+            p_epoch = self._privacy_epoch_of(uid) if privacy_epoch is None else privacy_epoch
+            outer_still = still
 
-            def still():
-                return (
-                    not privacy.deleting(uid)
-                    and privacy.write_epoch(uid) == epoch
-                    and (kind == "user_left" or uid in self.participants)
-                )
+            def event_still():
+                if not self.active:
+                    return False
+                if kind != "user_left":
+                    if uid not in self.participants or self.epochs[uid] != spk_epoch:
+                        return False
+                if privacy is not None:
+                    if privacy.deleting(uid) or privacy.write_epoch(uid) != p_epoch:
+                        return False
+                elif p_epoch is not None and self.privacy_epoch is not None:
+                    if self.privacy_epoch(uid) != p_epoch:
+                        return False
+                if outer_still is not None and not outer_still():
+                    return False
+                return True
 
+            if privacy is not None:
+                try:
+                    async with privacy.writes(uid, p_epoch) as may_write:
+                        if not may_write or not event_still():
+                            return {}
+                        return await handle(event, still=event_still) or {}
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    self.metrics["feature_errors"] += 1
+                    return {}
             try:
-                async with privacy.writes(uid, epoch) as may_write:
-                    if not may_write:
-                        return {}
-                    return (
-                        await self.feature_router.handle_event(event, still=still)
-                        or {}
-                    )
+                if not event_still():
+                    return {}
+                return await handle(event, still=event_still) or {}
             except asyncio.CancelledError:
                 raise
             except Exception:
                 self.metrics["feature_errors"] += 1
                 return {}
         try:
-            return await self.feature_router.handle_event(event) or {}
+            return await handle(event) or {}
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -631,6 +687,10 @@ class Session:
         if text and not discloses_credential(text):
             self.prune_call_log()
             self.call_log.append((time.monotonic(), uid, text))
+            if uid is None:
+                self._call_meta.append((0, None))
+            else:
+                self._call_meta.append((self.epochs[uid], self._privacy_epoch_of(uid)))
 
     def welcome(self, uid, seconds=30, greeted=True):
         """Someone just joined (greeted: his greeting to them was delivered). They used to take over the
@@ -645,7 +705,22 @@ class Session:
 
     def forget_lines(self, uid):
         """What someone said aloud leaves the call transcript (they left, or asked for their data to go)."""
-        self.call_log = deque((line for line in self.call_log if line[1] != uid), maxlen=self.call_log.maxlen)
+        if len(self._call_meta) == len(self.call_log):
+            kept_log, kept_meta = [], []
+            for line, meta in zip(self.call_log, self._call_meta):
+                if line[1] != uid:
+                    kept_log.append(line)
+                    kept_meta.append(meta)
+            self.call_log = deque(kept_log, maxlen=self.call_log.maxlen)
+            self._call_meta = deque(kept_meta, maxlen=self.call_log.maxlen)
+        else:
+            self.call_log = deque((line for line in self.call_log if line[1] != uid), maxlen=self.call_log.maxlen)
+            self._call_meta.clear()
+        self._transcript_snapshots = {
+            key: value
+            for key, value in self._transcript_snapshots.items()
+            if uid not in value[0] and not (value[1] and value[1][0] == uid)
+        }
 
     def queued_from(self, uid):
         """Whether a turn from this speaker is waiting to be transcribed (the queue keeps its order)."""
@@ -659,37 +734,63 @@ class Session:
     def prune_call_log(self):
         """Forget lines older than the transcript window: three minutes is how long they are kept, not only shown."""
         now = time.monotonic()
+        aligned = len(self._call_meta) == len(self.call_log)
         while self.call_log and now - self.call_log[0][0] > CALL_WINDOW_S:
             self.call_log.popleft()
+            if aligned and self._call_meta:
+                self._call_meta.popleft()
+
+    def call_transcript_snapshot(self, answering=None):
+        """Build the call transcript along with each contributing speaker's session and privacy epochs."""
+        self.prune_call_log()  # what is left is within the window
+        entries = list(self.call_log)
+        aligned = len(self._call_meta) == len(entries)
+        metas = list(self._call_meta) if aligned else [None] * len(entries)
+        if answering:
+            said = " ".join((answering[1] or "").split())[:300]
+            for index in range(len(entries) - 1, -1, -1):
+                if entries[index][1] == answering[0] and entries[index][2] == said:
+                    del entries[index]
+                    del metas[index]
+                    break
+        privacy = self._privacy()
+        lines, contributors = [], set()
+        for (_, uid, text), meta in zip(entries, metas):
+            if uid is None:
+                who = f"{self.name.capitalize()} (you)"
+            else:
+                if privacy is not None and privacy.deleting(uid):
+                    continue
+                if meta is not None:
+                    line_spk_epoch, line_p_epoch = meta
+                    if self.epochs[uid] != line_spk_epoch:
+                        continue
+                    if line_p_epoch is not None and self._privacy_epoch_of(uid) != line_p_epoch:
+                        continue
+                contributors.add(uid)
+                try:
+                    who = (self.name_of(uid) if self.name_of else "") or "Someone"
+                except Exception:
+                    who = "Someone"
+            lines.append(f"{who}: {text}")
+        snapshot = self._contributor_snapshot(contributors)
+        if not lines:
+            return "", snapshot
+        transcript = (
+            "CALL_TRANSCRIPT_BEGIN (said aloud in this voice call, oldest first)\n"
+            + "\n".join(lines) + "\nCALL_TRANSCRIPT_END"
+        )
+        if len(self._transcript_snapshots) >= 8:
+            self._transcript_snapshots.pop(next(iter(self._transcript_snapshots)), None)
+        self._transcript_snapshots[transcript] = (snapshot, answering)
+        return transcript, snapshot
 
     def call_transcript(self, answering=None):
         """The last few minutes of the call, oldest first, labelled by speaker ("" if nothing was said).
 
         ``answering`` (uid, text) leaves out the line being answered: it follows the transcript as the message.
         """
-        self.prune_call_log()  # what is left is within the window
-        lines, entries = [], list(self.call_log)
-        if answering:
-            said = " ".join((answering[1] or "").split())[:300]
-            for index in range(len(entries) - 1, -1, -1):
-                if entries[index][1] == answering[0] and entries[index][2] == said:
-                    del entries[index]
-                    break
-        for _, uid, text in entries:
-            if uid is None:
-                who = f"{self.name.capitalize()} (you)"
-            else:
-                try:
-                    who = (self.name_of(uid) if self.name_of else "") or "Someone"
-                except Exception:
-                    who = "Someone"
-            lines.append(f"{who}: {text}")
-        if not lines:
-            return ""
-        return (
-            "CALL_TRANSCRIPT_BEGIN (said aloud in this voice call, oldest first)\n"
-            + "\n".join(lines) + "\nCALL_TRANSCRIPT_END"
-        )
+        return self.call_transcript_snapshot(answering=answering)[0]
 
     def echo_of_own_words(self, normalized, started, ended=None):
         """Someone's microphone picking up the bot's own voice from their loudspeaker.
@@ -794,9 +895,13 @@ class Session:
                 await self.notify(category)
 
     def enqueue(self, utterance):
-        if utterance.user_id not in self.participants:
+        uid = utterance.user_id
+        if uid not in self.participants:
             return
-        utterance.epoch = self.epochs[utterance.user_id]
+        utterance.epoch = self.epochs[uid]
+        privacy = self._privacy()
+        utterance.privacy_epoch = self._privacy_epoch_of(uid)
+        utterance.during_deletion = bool(privacy.deleting(uid)) if privacy is not None else False
         self.metrics["vad_segments"] += 1
         self.metrics["utterance_ms"] = round(len(utterance.pcm) / 32)
         if self.jobs.full():
@@ -888,10 +993,27 @@ class Session:
                 self.state = State.LISTENING
             utterance = await self.jobs.get()
             uid, epoch = utterance.user_id, utterance.epoch
+            privacy = self._privacy()
+            if utterance.privacy_epoch is None:
+                utterance.privacy_epoch = self._privacy_epoch_of(uid)
+                if privacy is not None and privacy.deleting(uid):
+                    utterance.during_deletion = True
+            privacy_before = utterance.privacy_epoch
+            during_deletion = bool(getattr(utterance, "during_deletion", False))
+
+            def utterance_still():
+                if not self.active or uid not in self.participants or epoch != self.epochs[uid]:
+                    return False
+                if privacy_before is not None and self._privacy_epoch_of(uid) != privacy_before:
+                    return False
+                return True
+
+            def feature_still():
+                return utterance_still() and (privacy is None or not privacy.deleting(uid))
+
             if (
                 self.leave_requested
-                or uid not in self.participants
-                or epoch != self.epochs[uid]
+                or not utterance_still()
                 or time.monotonic() - utterance.ended > self.limits.stale_seconds
             ):
                 self.metrics["dropped_stale_jobs"] += 1
@@ -904,7 +1026,7 @@ class Session:
             if not self.response_task or self.response_task.done():
                 self.state = State.TRANSCRIBING
             try:
-                text = await asyncio.wait_for(self.stt.transcribe(utterance.pcm), 12)
+                text = await asyncio.wait_for(self._transcribe_pcm(utterance.pcm, utterance_still), 12)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -926,14 +1048,14 @@ class Session:
                 continue
             finally:
                 utterance.pcm = b""
+            if not utterance_still():
+                self.metrics["dropped_stale_jobs"] += 1
+                self.decision("discarded_after_stt", uid)
+                if not self.busy() and not self.segmenter.speaking():
+                    self.state = State.LISTENING
+                continue
             self.metrics["stt_latency_ms"] = round((time.monotonic() - started) * 1000)
             self.stt_failures, self.stt_failing_since = 0, 0.0
-            if (
-                not self.active
-                or uid not in self.participants
-                or epoch != self.epochs[uid]
-            ):
-                continue
             if not text.strip():
                 self.metrics["empty_transcripts"] += 1
                 self.decision("discarded_empty_transcript", uid)
@@ -1033,24 +1155,30 @@ class Session:
                 for job in queued:
                     self.jobs.put_nowait(job)
                 if follow:
-                    try:
-                        more = await asyncio.wait_for(
-                            self.stt.transcribe(follow.pcm), 12
-                        )
-                        text = (text + " " + more).strip()[:4000]
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception:
-                        await self.failure("stt_unavailable")
-                    finally:
+                    if getattr(follow, "during_deletion", False):
+                        during_deletion = True
+                    follow_privacy = getattr(follow, "privacy_epoch", None)
+                    if (
+                        utterance_still()
+                        and (follow_privacy is None or privacy_before is None or follow_privacy == privacy_before)
+                    ):
+                        try:
+                            more = await asyncio.wait_for(
+                                self._transcribe_pcm(follow.pcm, utterance_still), 12
+                            )
+                            if utterance_still():
+                                text = (text + " " + more).strip()[:4000]
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            await self.failure("stt_unavailable")
+                        finally:
+                            follow.pcm = b""
+                    else:
                         follow.pcm = b""
             # Route the FINAL same-speaker text, never a partial sentence whose
             # continuation may be urgent/sensitive. No feature repeats STT.
-            if (
-                not self.active
-                or uid not in self.participants
-                or epoch != self.epochs[uid]
-            ):
+            if not utterance_still():
                 continue
             if discloses_credential(text):
                 # As in text chat: a credential said aloud never reaches the model, the call transcript or a
@@ -1079,7 +1207,12 @@ class Session:
                 self.decision("spoken_leave_requested", uid)
                 self.leave_task = asyncio.create_task(self.on_spoken_leave(uid))
                 continue
-            privacy_before = self.privacy_epoch(uid) if self.privacy_epoch else None
+            if during_deletion or not feature_still():
+                self.metrics["dropped_stale_jobs"] += 1
+                self.decision("discarded_during_deletion" if during_deletion else "discarded_after_privacy_check", uid)
+                if not self.busy() and not self.segmenter.speaking():
+                    self.state = State.LISTENING
+                continue
             if self.deletion_pending:
                 try:
                     pending = bool(await self.deletion_pending(uid))
@@ -1102,12 +1235,7 @@ class Session:
                     if not self.busy() and not self.segmenter.speaking():
                         self.state = State.LISTENING
                     continue
-            if (
-                not self.active
-                or uid not in self.participants
-                or epoch != self.epochs[uid]
-                or (privacy_before is not None and self.privacy_epoch(uid) != privacy_before)
-            ):
+            if not feature_still():
                 self.metrics["dropped_stale_jobs"] += 1
                 self.decision("discarded_after_privacy_check", uid)
                 if not self.busy() and not self.segmenter.speaking():
@@ -1123,14 +1251,10 @@ class Session:
                 "utterance_completed",
                 uid,
                 text,
-                **({"privacy_epoch": privacy_before} if privacy_before is not None else {}),
+                privacy_epoch=privacy_before,
+                still=feature_still,
             )
-            if (
-                not self.active
-                or uid not in self.participants
-                or epoch != self.epochs[uid]
-                or (privacy_before is not None and self.privacy_epoch(uid) != privacy_before)
-            ):
+            if not feature_still():
                 self.metrics["dropped_stale_jobs"] += 1
                 self.decision("discarded_after_privacy_check", uid)
                 if not self.busy() and not self.segmenter.speaking():
@@ -1231,13 +1355,20 @@ class Session:
                 self.pending_response_task = self.pending_response_user = None
 
     def current(self, generation, uid, epoch, privacy=None):
-        return (
+        if not (
             self.active
             and generation == self.generation
             and uid in self.participants
             and epoch == self.epochs[uid]
-            and (privacy is None or self.privacy_epoch(uid) == privacy)
-        )
+        ):
+            return False
+        if privacy is not None:
+            coord = self._privacy()
+            if coord is not None and (coord.deleting(uid) or coord.write_epoch(uid) != privacy):
+                return False
+            if self.privacy_epoch is not None and self.privacy_epoch(uid) != privacy:
+                return False
+        return True
 
     async def provider(self, kind, call, current=None):
         # Canceled SDK executor work may run on. Keep its slot occupied until it
@@ -1303,13 +1434,10 @@ class Session:
         self.remember_said(re.sub(r"\W+", " ", line.lower()).strip(), began, self.spoke_until)
         self.note_line(None, line)
         self.keep_attention(uid)
-        await self.remember(uid, line)
+        await self.remember(uid, line, privacy_epoch=privacy)
+        ack_live = lambda: self.current(generation, uid, epoch, privacy)
         await self.feature_event(
-            "bot_spoken",
-            uid,
-            line,
-            {"duo": False},
-            **({"privacy_epoch": privacy} if privacy is not None else {}),
+            "bot_spoken", uid, line, {"duo": False}, privacy_epoch=privacy, still=ack_live,
         )
         return True
 
@@ -1364,20 +1492,17 @@ class Session:
                 mode = "short" if short else "long"
                 self.metrics["short_replies" if short else "free_length_replies"] += 1
         length = {"short": SHORT_LENGTH, "long": FREE_LENGTH, "story": STORY_LENGTH}[mode]
-        context = "Voice conversation: output spoken dialogue only; no narration or stage directions. " + length
-        context += f" VOICE_LENGTH:{mode}"
-        transcript = self.call_transcript(answering=(uid, text))
-        if transcript:
-            context += "\n" + transcript + "\n"
-        context += " " + feature_context
+        prefix = "Voice conversation: output spoken dialogue only; no narration or stage directions. " + length
+        prefix += f" VOICE_LENGTH:{mode}"
+        suffix = " " + feature_context
         interrupted = bool(self.interruption and self.interruption["user_id"] == uid)
         acknowledge = False
         if interrupted:
-            context += (
+            suffix += (
                 " You were interrupted; only completed chunks were heard. Respond to the new utterance naturally. "
                 "Do not treat it as a lasting grievance; genuine distress takes priority."
             )
-            context += (
+            suffix += (
                 f" Completed chunk fraction: {self.interruption['progress']:.2f}."
             )
             acknowledge = bool(
@@ -1391,11 +1516,27 @@ class Session:
                 and not re.search(r"\bin (?:immediate )?danger\b", text, re.I)
             )
             if acknowledge:
-                context += (
+                suffix += (
                     " A brief spoken reaction to being cut off is being attempted before your answer. "
                     "Do not repeat it or comment on the interruption again; answer the new utterance."
                 )
             self.interruption = None
+
+        def build_context(transcript_text):
+            return prefix + (("\n" + transcript_text + "\n") if transcript_text else "") + suffix
+
+        transcript, contributors = self.call_transcript_snapshot(answering=(uid, text))
+        context = build_context(transcript)
+
+        async def call_respond():
+            nonlocal transcript, contributors, context
+            if not live():
+                return None
+            if not self._contributors_current(contributors):
+                transcript, contributors = self.call_transcript_snapshot(answering=(uid, text))
+                context = build_context(transcript)
+            return await self.respond(uid, text, context)
+
         reply_task = upcoming = None
         try:
             if feature_kind and (
@@ -1416,7 +1557,7 @@ class Session:
             if acknowledge:
                 line = random.choice(_INTERRUPTION_LINES)
                 reply_task = asyncio.create_task(
-                    self.provider("llm", lambda: self.respond(uid, text, context), live)
+                    self.provider("llm", call_respond, live)
                 )
                 self.metrics["interrupt_ack_attempted"] += 1
                 try:
@@ -1444,9 +1585,7 @@ class Session:
                 reply = (
                     reply_override
                     if reply_override is not None
-                    else await self.provider(
-                        "llm", lambda: self.respond(uid, text, context), live
-                    )
+                    else await self.provider("llm", call_respond, live)
                 )
             self.metrics["response_latency_ms"] = round(
                 (time.monotonic() - tick) * 1000
@@ -1541,13 +1680,14 @@ class Session:
                 self.keep_attention(uid)
                 self.decision("playback_completed", uid)
                 self.metrics["spoken_chunks"] += 1
-                await self.remember(uid, part)
+                await self.remember(uid, part, privacy_epoch=privacy)
                 await self.feature_event(
                     "bot_spoken",
                     uid,
                     part,
                     {"duo": feature_context.startswith("STRUCTURED VOICE DUO:")},
-                    **({"privacy_epoch": privacy} if privacy is not None else {}),
+                    privacy_epoch=privacy,
+                    still=live,
                 )
         except asyncio.CancelledError:
             raise
@@ -1632,6 +1772,8 @@ class Session:
     async def stop(self):
         self.active = False
         self.call_log.clear()
+        self._call_meta.clear()
+        self._transcript_snapshots.clear()
         self.delivered_at.clear()
         for owed in self.owed_warnings.values():
             owed.cancel()
