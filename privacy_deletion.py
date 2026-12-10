@@ -56,6 +56,10 @@ class PrivacyDeletionCoordinator:
         # Per-person lock so deletions for the same person run one at a time; deleted when idle so a lock never
         # outlives the event loop it was created in (Python 3.9).
         self._turns = {}
+        # When each person's latest deletion in this process started (time.time()). With the started_at of the
+        # jobs ledger (kept retention_days) it tells what was written before their deletion: Discord still holds
+        # those messages, and they must not be used again.
+        self._started = {}
 
     def write_epoch(self, user_id: int) -> int:
         """Take this when a reply for the user starts; pass it to writes() when the reply saves anything."""
@@ -167,6 +171,35 @@ class PrivacyDeletionCoordinator:
         finally:
             await db.close()
 
+    async def deletion_cutoff(self, user_id: int) -> float | None:
+        """Anything this person wrote at or before the returned time (time.time() seconds) may no longer be used:
+        when their latest deletion started, or infinity while one is running or unfinished; None when they have no
+        deletion on record. Reads only; stores nothing."""
+        if self._deleting[user_id]:
+            return float("inf")
+        started = self._started.get(user_id)
+        db = await self._connect()
+        try:
+            exists = await (await db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='privacy_deletion_jobs'"
+            )).fetchone()
+            if exists:
+                row = await (await db.execute(
+                    "SELECT MAX(created_at), "
+                    "MAX(CASE WHEN status IN ('PENDING','IN_PROGRESS','RETRYABLE') THEN 1 ELSE 0 END) "
+                    "FROM privacy_deletion_jobs WHERE user_id=?",
+                    (user_id,),
+                )).fetchone()
+                if row and row[1]:
+                    return float("inf")
+                if row and row[0] is not None:
+                    started = max(started or 0.0, float(row[0]))
+        finally:
+            await db.close()
+        if self._deleting[user_id]:
+            return float("inf")
+        return started
+
     async def unfinished(self, request_id: str) -> bool:
         """Whether this deletion request is still unfinished (a retry button retries only its own request)."""
         db = await self._connect()
@@ -269,6 +302,7 @@ class PrivacyDeletionCoordinator:
     async def run(self, user_id: int, *, create: bool = True) -> DeletionResult | None:
         self._epochs[user_id] += 1
         self._deleting[user_id] += 1
+        self._started[user_id] = time.time()
         try:
             async with self._turn(user_id):
                 return await self._delete(user_id, create=create)
@@ -288,6 +322,7 @@ class PrivacyDeletionCoordinator:
                 return None
             self._epochs[user_id] += 1
             self._deleting[user_id] += 1
+            self._started[user_id] = time.time()
             try:
                 return await self._delete(user_id, retried=request_id)
             finally:

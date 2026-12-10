@@ -318,6 +318,21 @@ the call transcript, passed to VC features, or saved for them, in the call or in
 work). If the bot restarts before the deletion has run again, it stays queued until they confirm the wipe again
 (`!forget all`).
 
+Privacy state is taken where the audio enters. The receive backend asks the deletion coordinator about each frame as it
+arrives, on Discord's receive thread (plain counters, no await, no lock), and queues the frame with the speaker's
+deletion epoch and whether their deletion is running. The segmenter keeps the epoch of a segment's first frame and marks
+the segment when any frame was received during a deletion or under a later epoch, so audio that waited in the receive
+queue while a deletion started and finished is still dropped after transcription. Speech affected by a deletion is
+dropped before the credential check, so it cannot prompt a spoken warning that is then saved; a credential warning said
+for unaffected speech is saved under the utterance's own deletion epoch. Only a spoken leave is still obeyed.
+
+The reply length and the call transcript go from the session to the reply pipeline as arguments of their own
+(`transcript=`, `voice_length=`), never written into the context text and searched for again by marker: a display name
+equal to `CALL_TRANSCRIPT_END` used to cut the transcript short and leave the rest of it, a deleted speaker's line
+included, in the extra context. Names and spoken lines written into the transcript cannot imitate its markers either
+(`CALL_TRANSCRIPT_BEGIN`/`END` and `VOICE_LENGTH:` in them are written with spaces).
+
+
 Self/other-bot identity filtering prevents bot-to-bot STT loops. A small exact-text
 echo guard also rejects repeated output while that line plays or within 3 seconds after it ended (someone saying
 his words later is talking, not echo, also once he has said something else since; repeating an identical line keeps a

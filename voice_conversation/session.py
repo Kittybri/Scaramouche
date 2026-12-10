@@ -28,6 +28,16 @@ def _transcript_digest(text: str) -> str:
     return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
 
 
+_PIPELINE_MARKERS = re.compile(r"CALL_TRANSCRIPT_(BEGIN|END)|VOICE_LENGTH:", re.I)
+
+
+def _plain(text: str) -> str:
+    """A name or a spoken line as written into the transcript: it can never imitate the markers that frame it."""
+    return _PIPELINE_MARKERS.sub(
+        lambda m: f"CALL TRANSCRIPT {m.group(1).upper()}" if m.group(1) else "VOICE LENGTH ", text or "",
+    )
+
+
 def needs_immediate_voice_help(text: str) -> bool:
     """Do not put a character quip before a possible request for real help."""
     return bool(re.search(
@@ -508,6 +518,18 @@ class Session:
         deleting = bool(privacy.deleting(uid)) if privacy is not None else False
         return p_epoch, deleting
 
+    def _received_privacy(self, uid, frame):
+        """The speaker's privacy state for a frame: as the receive backend recorded it on arrival (a frame can wait in
+        the queue while a deletion starts and finishes), combined with the state now."""
+        p_epoch, deleting = self._speaker_privacy_state(uid)
+        received = frame[3] if len(frame) > 3 else None
+        if received is not None:
+            r_epoch, r_deleting = received
+            deleting = deleting or bool(r_deleting)
+            if r_epoch is not None:
+                p_epoch = r_epoch  # the epoch it was spoken at; a later one means it predates a deletion
+        return p_epoch, deleting
+
     @staticmethod
     def _transcript_digest(text: str) -> str:
         return _transcript_digest(text)
@@ -800,7 +822,7 @@ class Session:
                     who = "Someone"
             if oldest_ts is None or ts < oldest_ts:
                 oldest_ts = ts
-            lines.append(f"{who}: {text}")
+            lines.append(f"{_plain(who)}: {_plain(text)}")
         snapshot = self._contributor_snapshot(contributors)
         if not lines:
             return "", snapshot
@@ -975,24 +997,15 @@ class Session:
                     return
                 for _ in range(self.limits.frame_queue):
                     try:
-                        uid, pcm, stamp = self.backend.frames.get_nowait()
+                        frame = self.backend.frames.get_nowait()
                     except queue.Empty:
                         break
+                    uid, pcm, stamp = frame[0], frame[1], frame[2]
                     if uid not in self.participants or time.monotonic() - stamp > 1:
                         continue
-                    p_epoch, deleting = self._speaker_privacy_state(uid)
-                    utterance, sustained = self.segmenter.feed(uid, pcm, stamp)
-                    segment = self.segmenter.users.get(uid)
-                    if segment is not None:
-                        if getattr(segment, "privacy_epoch", None) is None:
-                            segment.privacy_epoch = p_epoch
-                        if deleting:
-                            segment.during_deletion = True
-                    if utterance is not None:
-                        if utterance.privacy_epoch is None:
-                            utterance.privacy_epoch = p_epoch
-                        if deleting:
-                            utterance.during_deletion = True
+                    utterance, sustained = self.segmenter.feed(
+                        uid, pcm, stamp, privacy=self._received_privacy(uid, frame)
+                    )
                     if sustained >= self.limits.start_ms:
                         if not self.response_task or self.response_task.done():
                             self.state = State.USER_SPEAKING
@@ -1231,6 +1244,15 @@ class Session:
             # continuation may be urgent/sensitive. No feature repeats STT.
             if not utterance_still():
                 continue
+            spoken_leave = bool(self.on_spoken_leave and is_spoken_leave_command(text, self.name))
+            if (during_deletion or not feature_still()) and not (spoken_leave and not discloses_credential(text)):
+                # Speech affected by their deletion goes no further, not even to prompt a warning (which was spoken
+                # and saved after the wipe); only a spoken leave is still obeyed.
+                self.metrics["dropped_stale_jobs"] += 1
+                self.decision("discarded_during_deletion" if during_deletion else "discarded_after_privacy_check", uid)
+                if not self.busy() and not self.segmenter.speaking():
+                    self.state = State.LISTENING
+                continue
             if discloses_credential(text):
                 # As in text chat: a credential said aloud never reaches the model, the call transcript or a
                 # feature. If it was said to him, he says so instead of answering.
@@ -1244,14 +1266,16 @@ class Session:
                     if self.busy():
                         owed = self.owed_warnings.get(uid)
                         if not owed or owed.done():
-                            owed = asyncio.create_task(self.dispatch_response(uid, "", epoch, None, plan))
+                            owed = asyncio.create_task(
+                                self.dispatch_response(uid, "", epoch, None, plan, privacy=privacy_before)
+                            )
                             self.owed_warnings[uid] = owed
                             owed.add_done_callback(
                                 lambda done, uid=uid: self.owed_warnings.get(uid) is done
                                 and self.owed_warnings.pop(uid, None)
                             )
                     else:
-                        await self.dispatch_response(uid, "", epoch, utterance.ended, plan)
+                        await self.dispatch_response(uid, "", epoch, utterance.ended, plan, privacy=privacy_before)
                 continue
             if self.on_spoken_leave and is_spoken_leave_command(text, self.name):
                 self.leave_requested = True
@@ -1556,8 +1580,10 @@ class Session:
                 mode = "short" if short else "long"
                 self.metrics["short_replies" if short else "free_length_replies"] += 1
         length = {"short": SHORT_LENGTH, "long": FREE_LENGTH, "story": STORY_LENGTH}[mode]
+        # The length and the call transcript go to the reply pipeline as arguments of their own: they used to be
+        # written into this text and searched for again by marker, and a display name equal to a marker cut the
+        # transcript short and left the rest of it, a deleted speaker's line included, in the extra context.
         prefix = "Voice conversation: output spoken dialogue only; no narration or stage directions. " + length
-        prefix += f" VOICE_LENGTH:{mode}"
         suffix = " " + feature_context
         interrupted = bool(self.interruption and self.interruption["user_id"] == uid)
         acknowledge = False
@@ -1587,7 +1613,7 @@ class Session:
             self.interruption = None
 
         def build_context(transcript_text):
-            return prefix + (("\n" + transcript_text + "\n") if transcript_text else "") + suffix
+            return prefix + suffix  # the transcript itself is passed separately (transcript=)
 
         transcript_digests = set()
         if reply_override is None and audio_override is None:
@@ -1618,6 +1644,7 @@ class Session:
                 context = build_context(transcript)
             return await self.respond(
                 uid, text, context, still=speaker_live, on_contributors=record_contributors,
+                transcript=transcript, voice_length=mode,
             )
 
         reply_task = upcoming = None

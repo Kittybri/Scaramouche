@@ -6,7 +6,7 @@ import discord
 from discord.ext import commands, tasks
 import aiohttp
 from groq import Groq, GroqError
-import os, re, random, asyncio, io, time, logging, json, sqlite3, contextlib
+import os, re, random, asyncio, io, time, logging, json, sqlite3, contextlib, collections
 from urllib.parse import quote_plus
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -490,6 +490,68 @@ def _privacy_epoch_for(user_id, interaction=None):
     return epoch
 
 
+class TopicForgetFence:
+    """!forget <topic> against learning already under way for the same person.
+
+    Learning wrote a reply's message into callback_memory and the memory bank after a "!forget" for it had finished,
+    restoring what was forgotten. A forget now moves the person's epoch on before it deletes anything; learning
+    records the epoch when its reply starts and rechecks it before each write; and the forget waits (bounded) for
+    learning already under way, deleting again once it ends if it outlasts the wait."""
+
+    def __init__(self, settle_seconds=10.0):
+        self.settle_seconds = settle_seconds
+        self._epochs = collections.Counter()
+        self._learning = collections.Counter()
+        self._idle = {}
+
+    def epoch(self, user_id):
+        return self._epochs[user_id]
+
+    def still(self, user_id, epoch):
+        return lambda: self._epochs[user_id] == epoch
+
+    def begin(self, user_id):
+        self._epochs[user_id] += 1
+
+    @contextlib.asynccontextmanager
+    async def learning(self, user_id):
+        self._learning[user_id] += 1
+        try:
+            yield
+        finally:
+            self._learning[user_id] -= 1
+            if self._learning[user_id] <= 0:
+                del self._learning[user_id]
+                for idle in self._idle.pop(user_id, ()):
+                    idle.set()
+
+    async def settled(self, user_id, timeout=-1):
+        """Wait until no learning of theirs is under way (timeout -1: settle_seconds; None: no limit). False if some
+        still was when the time ran out."""
+        timeout = self.settle_seconds if timeout == -1 else timeout
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while self._learning[user_id]:
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                return False
+            idle = asyncio.Event()  # one per wait, so none outlives the event loop it was made in (Python 3.9)
+            self._idle.setdefault(user_id, []).append(idle)
+            try:
+                await asyncio.wait_for(idle.wait(), remaining)
+            except asyncio.TimeoutError:
+                return False
+            finally:
+                waiting = self._idle.get(user_id)
+                if waiting and idle in waiting:
+                    waiting.remove(idle)
+                    if not waiting:
+                        del self._idle[user_id]
+        return True
+
+
+TOPIC_FORGETS = TopicForgetFence()
+
+
 def _still_for_interaction(user_id, interaction=None, *, epoch=None):
     if epoch is None:
         epoch = getattr(interaction, "privacy_epoch", None)
@@ -756,34 +818,55 @@ async def _apply_phrase_policy(
     return replace_opening_phrase(BOT_NAME, updated, recent_messages)
 
 
-async def _learn_user_state(user_id: int, user_message: str):
+class _GuardedWrites:
+    """The memory store as learning uses it: each call first rechecks still() and raises ReplyWithdrawn when it
+    fails, so a write can never be added that skips the check."""
+
+    def __init__(self, store, still):
+        self._store, self._still = store, still
+
+    def __getattr__(self, name):
+        method = getattr(self._store, name)
+        still = self._still
+
+        async def call(*args, **kwargs):
+            if still is not None and not still():
+                raise ReplyWithdrawn()
+            return await method(*args, **kwargs)
+
+        return call
+
+
+async def _learn_user_state(user_id: int, user_message: str, still=None):
+    """still: rechecked before each write (see _GuardedWrites)."""
+    db = _GuardedWrites(mem, still)
     try:
-        current = await mem.get_user(user_id)
+        current = await db.get_user(user_id)
         if not current:
             return
         profile = apply_style_deltas(current.get("style_profile"), analyze_style_deltas(user_message))
-        await mem.set_style_profile(user_id, profile)
+        await db.set_style_profile(user_id, profile)
         debug_event("memory", f"{BOT_NAME} style_profile user={user_id} traits={','.join(sorted([k for k, v in profile.items() if v >= 8])[:3]) or 'none'}")
 
         callback_memory = extract_callback_candidate(user_message)
         if callback_memory:
-            await mem.set_callback_memory(user_id, callback_memory)
+            await db.set_callback_memory(user_id, callback_memory)
             debug_event("memory", f"{BOT_NAME} callback_updated user={user_id}")
         for topic in detect_topics(user_message):
-            await mem.record_topic(user_id, topic)
+            await db.record_topic(user_id, topic)
             debug_event("memory", f"{BOT_NAME} topic user={user_id} topic_chars={len(topic)}")
 
         if detect_repair_signal(user_message) and current.get("conflict_open"):
-            resolved = await mem.record_repair_attempt(user_id, user_message[:180])
-            await mem.update_trust(user_id, +2)
-            await mem.update_affection(user_id, +1)
-            await mem.set_callback_memory(user_id, f"They tried to repair things: {user_message[:180]}")
+            resolved = await db.record_repair_attempt(user_id, user_message[:180])
+            await db.update_trust(user_id, +2)
+            await db.update_affection(user_id, +1)
+            await db.set_callback_memory(user_id, f"They tried to repair things: {user_message[:180]}")
             debug_event("memory", f"{BOT_NAME} conflict_repair user={user_id} resolved={resolved}")
         elif detect_conflict_signal(user_message) and (current.get("romance_mode") or current.get("affection", 0) >= 30):
-            await mem.open_conflict(user_id, user_message[:180])
+            await db.open_conflict(user_id, user_message[:180])
             debug_event("memory", f"{BOT_NAME} conflict_opened user={user_id}")
 
-        refreshed = await mem.get_user(user_id)
+        refreshed = await db.get_user(user_id)
         if not refreshed:
             return
         arc = compute_emotional_arc(
@@ -793,8 +876,10 @@ async def _learn_user_state(user_id: int, user_message: str):
             refreshed.get("conflict_open", False),
             refreshed.get("repair_count", 0),
         )
-        await mem.set_emotional_arc(user_id, arc)
+        await db.set_emotional_arc(user_id, arc)
         debug_event("memory", f"{BOT_NAME} arc user={user_id} arc={arc}")
+    except ReplyWithdrawn:
+        return  # their data was deleted, or a "!forget <topic>" of theirs started: nothing more is written
     except Exception as e:
         log_error("learn_user_state", e)
 
@@ -1385,12 +1470,33 @@ async def _handle_partner_message(message, target_info: dict | None = None) -> b
         log_error("handle_partner_message", e)
     return True
 
+async def _written_before_deletion(msg, checked=None) -> bool:
+    """Whether a Discord message may no longer be used because its (human) author's data was deleted after it was
+    written, or a deletion of theirs is under way. Discord keeps such messages; the bot does not reuse them.
+    checked: an optional per-call cache {author id: deletion cutoff}, so one lookup serves all their messages."""
+    author = getattr(msg, "author", None)
+    if author is None or getattr(author, "bot", False):
+        return False
+    created = getattr(msg, "created_at", None)
+    try:
+        written = created.timestamp() if created is not None else 0.0
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        written = 0.0  # unknown: treated as older than any deletion
+    if checked is None:
+        checked = {}
+    if author.id not in checked:
+        checked[author.id] = await PRIVACY_DELETION.deletion_cutoff(author.id)
+    cutoff = checked[author.id]
+    return cutoff is not None and written <= cutoff
+
+
 # ── Channel context ───────────────────────────────────────────────────────────
 async def fetch_channel_context(channel, limit: int | None = None) -> str:
     try:
         if not hasattr(channel, 'history'): return ""
         limit = limit or CONFIG.channel_context_limit
         msgs = []
+        withdrawn = {}  # author id -> deletion cutoff, looked up once per author
         bot_user = channel.guild.me if hasattr(channel,'guild') and channel.guild else None
         async for msg in channel.history(limit=limit):
             # In DMs, include bot messages (they are Scaramouche's replies)
@@ -1399,6 +1505,8 @@ async def fetch_channel_context(channel, limit: int | None = None) -> str:
                 is_self = (bot_user and msg.author == bot_user) or msg.author == bot.user
                 is_partner = PARTNER_BOT_ID and msg.author.id == PARTNER_BOT_ID
                 if not is_self and not is_partner: continue
+            if await _written_before_deletion(msg, withdrawn):
+                continue  # written before its author's data was deleted
             text = msg.content[:150].strip()
             # Detect voice messages (mp3 attachments with no text)
             has_voice = any(a.filename.endswith(".mp3") for a in msg.attachments)
@@ -1425,7 +1533,11 @@ async def fetch_channel_context(channel, limit: int | None = None) -> str:
             else:
                 author_name = msg.author.display_name
             if not text: continue
-            if msg.reference and msg.reference.resolved and not isinstance(msg.reference.resolved, discord.DeletedReferencedMessage):
+            if (
+                msg.reference and msg.reference.resolved
+                and not isinstance(msg.reference.resolved, discord.DeletedReferencedMessage)
+                and not await _written_before_deletion(msg.reference.resolved, withdrawn)
+            ):
                 ref = msg.reference.resolved
                 ref_author = "Scaramouche (you)" if ref.author.id == bot.user.id else ("Wanderer" if (PARTNER_BOT_ID and ref.author.id == PARTNER_BOT_ID) else ref.author.display_name)
                 ref_preview = (ref.content or "")[:50].strip()
@@ -2133,7 +2245,6 @@ _QUERY_STOP = re.compile(
     r"|,\s*(?:(?:and|so)\s+)?(?=" + _STATEMENT + r")"
     r"|\s+(?:and|so)\s+(?=(?:my|i|i'm|i'll|i've|i'd|we|we're|we've|our|he|she|they)\b|" + _POSSESSIVE_STATE + r")"
     r"|\s+so\s+(?=" + _SINGULAR_SUBJECT_VERB + r")"
-    r"|(?P<and_stmt>\s+and\s+(?=" + _SINGULAR_SUBJECT_VERB + r"))"
     # their reason is not part of it: "tomorrow's weather, because my appointment is at noon", "..., since I'm out"
     r"|,\s*(?=(?:since|as|cause|cuz|coz)\b)"
     r"|\s+(?=(?:since|as|cause|cuz|coz)\s+(?:my|i|i'm|i'll|i've|we|we're|our|it's|there's)\b)",
@@ -2167,6 +2278,78 @@ _QUERY_END = re.compile(
 )
 
 
+# An unpunctuated "and" followed by a remark about someone: see _and_remark.
+_BARE_AND = re.compile(r"\s+and\s+", re.I)
+_REMARK_WH = frozenset({
+    "that", "what", "whats", "who", "whom", "whose", "where", "when", "how", "why", "which", "whether", "if",
+})
+_REMARK_AUX = frozenset({
+    "is", "are", "am", "was", "were", "be", "been", "being", "do", "does", "did", "have", "has", "had", "will",
+    "would", "can", "could", "shall", "should", "may", "might", "must",
+    "isn't", "aren't", "wasn't", "weren't", "don't", "doesn't", "didn't", "haven't", "hasn't", "hadn't", "won't",
+    "wouldn't", "can't", "couldn't", "shouldn't", "mustn't", "isnt", "arent", "wasnt", "werent", "dont", "doesnt",
+    "didnt", "havent", "hasnt", "hadnt", "wont", "wouldnt", "cant", "couldnt", "shouldnt", "mustnt",
+})
+_REMARK_IRREGULAR = frozenset({
+    "broke", "fell", "got", "went", "came", "ran", "took", "gave", "made", "found", "lost", "left", "said", "told",
+    "felt", "kept", "began", "became", "saw", "heard", "met", "won", "sent", "spent", "paid", "bought", "caught",
+    "thought", "brought", "hurt", "quit", "slept", "woke", "drove", "rode", "wrote", "ate", "drank", "flew", "grew",
+    "knew", "threw", "wore", "tore", "hid", "fought", "sold", "stood", "sat", "held", "fed", "lives", "works",
+    "studies", "moves", "goes", "flies", "lands", "arrives", "leaves", "says", "thinks", "wants", "needs", "likes",
+    "loves", "hates", "gets", "comes", "stays", "visits", "knows", "tells", "calls", "texts", "meets", "wins",
+    "loses", "feels",
+})
+_REMARK_PRONOUN = frozenset({"her", "his", "him", "them", "their", "my", "me", "our", "she", "he", "they"})
+
+
+def _remark_verb(word: str) -> bool:
+    """A word that makes what follows "and" a clause. Case decides only for a Title-case word, which can be a name
+    ("May", "Will", "United"); lowercase and all-caps words are judged by what they are."""
+    if word[:1].isupper() and not word.isupper():
+        return False
+    low = word.lower().replace("’", "'")
+    return (
+        low in _REMARK_AUX
+        or low in _REMARK_IRREGULAR
+        or bool(_CLAUSE_VERB.fullmatch(low))
+        or (len(low) >= 4 and low.endswith("ed"))
+    )
+
+
+def _and_remark(after: str) -> bool:
+    """Whether what follows an unpunctuated "and" is a remark about someone (a subject, one person or several joined
+    by "and", then a verb or a pronoun) rather than more of the question: "and Pearl tested positive", "and Pearl
+    and Pat are at the clinic", "and Pearl broke her arm", "and Pearl can't go home"; not "and Osaka", "and Osaka
+    in May", "and what Messi said"."""
+    words = re.findall(r"[A-Za-z][A-Za-z'’-]*", after)[:6]
+    if len(words) < 2:
+        return False
+    first = words[0].lower().replace("’", "'")
+    if first in _REMARK_WH or first.endswith("'s") and first[:-2] in _REMARK_WH:
+        return False
+    for word in words[1:5]:
+        if _remark_verb(word) or word.lower() in _REMARK_PRONOUN and not word[:1].isupper():
+            return True
+    return False
+
+
+# Words whose capital letter says nothing about being a name: in "Where Is Kyoto" or "WHERE IS OSAKA" the casing
+# carries no information, and the question is judged as if lowercase.
+_CASE_NEUTRAL_WORDS = frozenset({
+    "is", "are", "was", "were", "be", "been", "do", "does", "did", "has", "have", "had", "would", "can", "could",
+    "should", "must", "to", "in", "on", "at", "of", "for", "from", "with", "by", "about", "into",
+})
+# auxiliaries that are also first names: right after the opener they may be the name ("when Will and Jada met")
+_NAME_LIKE_AUX = frozenset({"will", "may"})
+
+
+def _casing_uninformative(chunk: str) -> bool:
+    words = re.findall(r"[A-Za-z][A-Za-z'-]*", chunk)
+    if len(words) >= 2 and all(word.isupper() for word in words if len(word) > 1):
+        return True
+    return any(word[0].isupper() and word.lower() in _CASE_NEUTRAL_WORDS for word in words[1:])
+
+
 def _classify_and_question(before: str) -> str:
     """Three-outcome decision for an unpunctuated ``and`` before a singular statement when ``before`` opens a
     question: ``"keep"`` for joined capitalized names before the verb, ``"cut"`` for a complete clause with a
@@ -2182,13 +2365,22 @@ def _classify_and_question(before: str) -> str:
     if not words:
         return "ask"
     opener_words = opener.group(0).lower().split()
+    name_like_first = False
+    if _casing_uninformative(chunk):
+        # Capitals carry no information here: judge the words as lowercase. An auxiliary that is also a name right
+        # after the opener ("WHEN WILL AND ...") cannot be told from the name: that alone is not taken as a verb.
+        tail = tail.lower()
+        words = [word.lower() for word in words]
+        if words[0] in _NAME_LIKE_AUX:
+            name_like_first = True
+            words = words[1:] or ["x"]
 
     # Complete clause -> cut: lowercase auxiliary/contraction, "to <word>" infinitive, lowercase list verb,
     # or lowercase 4+-letter word ending in -s/-es/-ed not directly after a determiner or quantifier.
     has_verb = bool(_INFINITIVE_TO.search(tail) or _LOWER_CONTRACTION_AUX.search(tail))
     if not has_verb:
         prev = opener_words[-1]
-        for raw in words:
+        for index, raw in enumerate(words):
             if raw.islower():
                 if _LOWER_AUX_VERB.fullmatch(raw):
                     has_verb = True
@@ -2197,12 +2389,15 @@ def _classify_and_question(before: str) -> str:
                     if _CLAUSE_VERB.fullmatch(raw):
                         has_verb = True
                         break
-                    if len(raw) >= 4 and (raw.endswith("ed") or raw.endswith("s")):
+                    # the first word after the opener is the subject ("when cats ..."), not a verb ending in -s
+                    if index and len(raw) >= 4 and (raw.endswith("ed") or raw.endswith("s")):
                         has_verb = True
                         break
             prev = raw.lower()
     if has_verb:
         return "cut"
+    if name_like_first:
+        return "ask"
 
     # Joined names -> keep whole: after an optional "many/much <noun>" for "how many/how much", P consists
     # only of determiners and capitalized words (at least one capitalized word) and has no "to <word>".
@@ -2229,14 +2424,16 @@ def _classify_and_question(before: str) -> str:
 
 def _query_part(text: str) -> str:
     """Only what they ask about: not what they rule out, their reasons or their own remarks after it, nor his name."""
-    for match in _QUERY_STOP.finditer(text):
-        if match.group("and_stmt"):
-            decision = _classify_and_question(text[:match.start()])
+    stops = [(match.start(), False) for match in _QUERY_STOP.finditer(text)]
+    stops += [(match.start(), True) for match in _BARE_AND.finditer(text) if _and_remark(text[match.end():])]
+    for start, after_and in sorted(stops):
+        if after_and:
+            decision = _classify_and_question(text[:start])
             if decision == "keep":
                 continue
             if decision == "ask":
                 return ""
-        text = text[:match.start()]
+        text = text[:start]
         break
     return _QUERY_END.sub("", text.strip(" ,"))
 
@@ -2508,101 +2705,107 @@ async def _generate_character_reply(context):
     )
 
 
-async def _apply_interaction_learning(context):
+async def _apply_interaction_learning(context, still=None):
+    """still: rechecked before each write; learning stops at the first that fails (their data was deleted, or a
+    "!forget <topic>" of theirs started while it ran, which used to write the forgotten line back)."""
     request, interaction, signals = (
         context.request, context.interaction, context.derived.learning,
     )
-    await mem.add_message(
-        request.user_id, request.channel_id, "user", request.user_message,
-    )
-    # Assistant conversation memory remains exclusively in the delivery path.
-    lowered = request.user_message.lower()
-    if interaction.serious:
-        pass
-    elif any(keyword in lowered for keyword in RUDE_KW):
-        await mem.update_mood(request.user_id, -2)
-        await mem.update_trust(request.user_id, -1)
-    elif any(keyword in lowered for keyword in ROMANCE_KW):
-        user_data = await mem.get_user(request.user_id)
-        if user_data and not user_data.get("romance_mode", False):
-            await mem.set_mode(request.user_id, "romance_mode", True)
-            logger.info("romance mode enabled from explicit signal", extra={
-                "user_id": request.user_id,
-            })
-        await mem.update_mood(request.user_id, +1)
-        await mem.update_affection(request.user_id, +1)
-        await mem.update_trust(request.user_id, +1)
-        await mem.update_drift(request.user_id, +1)
-        _, threshold = await mem.increment_slow_burn(request.user_id)
-        if threshold:
-            await _self_model_policy().observe(SelfModelEvent(
-                "sustained_kindness", request.user_id, 8,
-                "A user sustained meaningful kindness across multiple days.",
-                {"attachment": .8, "concern": .6, "defensiveness": .2},
-                _relationship_significance(user_data),
-            ))
-        await mem.update_last_statement(
-            request.user_id, request.user_message[:200],
+    db = _GuardedWrites(mem, still)
+    try:
+        await db.add_message(
+            request.user_id, request.channel_id, "user", request.user_message,
         )
-    elif any(keyword in lowered for keyword in NICE_KW):
-        await mem.update_mood(request.user_id, +1)
-        await mem.update_affection(request.user_id, +1)
-        await mem.update_trust(request.user_id, +1)
-        await mem.update_last_statement(
-            request.user_id, request.user_message[:200],
-        )
-    elif signals.positive_score >= 2:
-        await mem.update_affection(request.user_id, +1)
-        await mem.update_mood(request.user_id, +1)
-        await mem.update_trust(request.user_id, +1)
-        await mem.update_drift(request.user_id, +1)
-    elif signals.positive_score == 1:
-        await mem.update_affection(request.user_id, +1)
-    elif signals.negative_score >= 2:
-        await mem.update_mood(request.user_id, -1)
-        await mem.update_trust(request.user_id, -1)
-    elif signals.negative_score == 1:
-        await mem.update_mood(request.user_id, -1)
+        # Assistant conversation memory remains exclusively in the delivery path.
+        lowered = request.user_message.lower()
+        if interaction.serious:
+            pass
+        elif any(keyword in lowered for keyword in RUDE_KW):
+            await db.update_mood(request.user_id, -2)
+            await db.update_trust(request.user_id, -1)
+        elif any(keyword in lowered for keyword in ROMANCE_KW):
+            user_data = await db.get_user(request.user_id)
+            if user_data and not user_data.get("romance_mode", False):
+                await db.set_mode(request.user_id, "romance_mode", True)
+                logger.info("romance mode enabled from explicit signal", extra={
+                    "user_id": request.user_id,
+                })
+            await db.update_mood(request.user_id, +1)
+            await db.update_affection(request.user_id, +1)
+            await db.update_trust(request.user_id, +1)
+            await db.update_drift(request.user_id, +1)
+            _, threshold = await db.increment_slow_burn(request.user_id)
+            if threshold:
+                await _self_model_policy().observe(SelfModelEvent(
+                    "sustained_kindness", request.user_id, 8,
+                    "A user sustained meaningful kindness across multiple days.",
+                    {"attachment": .8, "concern": .6, "defensiveness": .2},
+                    _relationship_significance(user_data),
+                ))
+            await db.update_last_statement(
+                request.user_id, request.user_message[:200],
+            )
+        elif any(keyword in lowered for keyword in NICE_KW):
+            await db.update_mood(request.user_id, +1)
+            await db.update_affection(request.user_id, +1)
+            await db.update_trust(request.user_id, +1)
+            await db.update_last_statement(
+                request.user_id, request.user_message[:200],
+            )
+        elif signals.positive_score >= 2:
+            await db.update_affection(request.user_id, +1)
+            await db.update_mood(request.user_id, +1)
+            await db.update_trust(request.user_id, +1)
+            await db.update_drift(request.user_id, +1)
+        elif signals.positive_score == 1:
+            await db.update_affection(request.user_id, +1)
+        elif signals.negative_score >= 2:
+            await db.update_mood(request.user_id, -1)
+            await db.update_trust(request.user_id, -1)
+        elif signals.negative_score == 1:
+            await db.update_mood(request.user_id, -1)
 
-    if not interaction.serious and signals.scenario == "emotional_comfort":
-        await mem.update_trust(request.user_id, +1)
-        if "softness" in signals.triggers or "protectiveness" in signals.triggers:
-            await mem.update_affection(request.user_id, +1)
-    elif not interaction.serious and signals.scenario == "combat_action":
-        await mem.update_mood(request.user_id, -1)
-        await mem.update_trust(request.user_id, +1)
-    elif not interaction.serious and signals.scenario == "lore_discussion":
-        await mem.update_trust(request.user_id, +1)
-        await mem.update_drift(request.user_id, +1)
-    elif not interaction.serious and signals.scenario == "relationship_progression":
-        await mem.update_affection(request.user_id, +1)
-        await mem.update_trust(request.user_id, +1)
-    elif not interaction.serious and signals.scenario == "introspection":
-        await mem.update_trust(request.user_id, +1)
-    if not interaction.serious and "jealousy" in signals.triggers:
-        await mem.update_mood(request.user_id, -1)
-        await mem.update_affection(request.user_id, +1)
-    if not interaction.serious and "protectiveness" in signals.triggers:
-        await mem.update_trust(request.user_id, +1)
-    if not interaction.serious and "boredom" in signals.triggers:
-        await mem.update_mood(request.user_id, -1)
-    if not interaction.serious and random.random() < .05:
-        await mem.update_drift(request.user_id, +1)
-    await _learn_user_state(request.user_id, request.user_message)
-    for kind, memory_text, weight in signals.memory_events:
-        await mem.add_memory_event(
-            request.user_id, kind, memory_text,
-            max(weight, _memory_weight_for(kind)),
-        )
-        debug_event("memory", f"{BOT_NAME} memory_bank user={request.user_id} kind={kind}")
-    if signals.scene_update:
-        await mem.update_scene_state(
-            request.channel_id, **signals.scene_update,
-        )
-        debug_event(
-            "scene",
-            f"{BOT_NAME} channel={request.channel_id} fields={','.join(signals.scene_update.keys())}",
-        )
+        if not interaction.serious and signals.scenario == "emotional_comfort":
+            await db.update_trust(request.user_id, +1)
+            if "softness" in signals.triggers or "protectiveness" in signals.triggers:
+                await db.update_affection(request.user_id, +1)
+        elif not interaction.serious and signals.scenario == "combat_action":
+            await db.update_mood(request.user_id, -1)
+            await db.update_trust(request.user_id, +1)
+        elif not interaction.serious and signals.scenario == "lore_discussion":
+            await db.update_trust(request.user_id, +1)
+            await db.update_drift(request.user_id, +1)
+        elif not interaction.serious and signals.scenario == "relationship_progression":
+            await db.update_affection(request.user_id, +1)
+            await db.update_trust(request.user_id, +1)
+        elif not interaction.serious and signals.scenario == "introspection":
+            await db.update_trust(request.user_id, +1)
+        if not interaction.serious and "jealousy" in signals.triggers:
+            await db.update_mood(request.user_id, -1)
+            await db.update_affection(request.user_id, +1)
+        if not interaction.serious and "protectiveness" in signals.triggers:
+            await db.update_trust(request.user_id, +1)
+        if not interaction.serious and "boredom" in signals.triggers:
+            await db.update_mood(request.user_id, -1)
+        if not interaction.serious and random.random() < .05:
+            await db.update_drift(request.user_id, +1)
+        await _learn_user_state(request.user_id, request.user_message, still=still)
+        for kind, memory_text, weight in signals.memory_events:
+            await db.add_memory_event(
+                request.user_id, kind, memory_text,
+                max(weight, _memory_weight_for(kind)),
+            )
+            debug_event("memory", f"{BOT_NAME} memory_bank user={request.user_id} kind={kind}")
+        if signals.scene_update:
+            await db.update_scene_state(
+                request.channel_id, **signals.scene_update,
+            )
+            debug_event(
+                "scene",
+                f"{BOT_NAME} channel={request.channel_id} fields={','.join(signals.scene_update.keys())}",
+            )
+    except ReplyWithdrawn:
+        return
 
 
 async def _claim_response_progression(context):
@@ -2676,6 +2879,11 @@ async def get_response(user_id, channel_id, user_message, user, display_name,
         effective_still = lambda _a=privacy_still, _b=still: bool(_a()) and bool(_b())
     else:
         effective_still = still if still is not None else privacy_still
+    # Learning from this reply is also withdrawn by a "!forget <topic>" of theirs that starts meanwhile.
+    forget_still = TOPIC_FORGETS.still(user_id, TOPIC_FORGETS.epoch(user_id))
+
+    def learning_still():
+        return forget_still() and (effective_still is None or bool(effective_still()))
     request = ResponseRequest(
         user_id, channel_id, user_message, display_name, author_mention,
         use_search, extra_context, is_owner, channel_obj, is_dm,
@@ -2719,18 +2927,18 @@ async def get_response(user_id, channel_id, user_message, user, display_name,
         )
 
     refreshed_user = context.user
-    async with PRIVACY_DELETION.writes(user_id, privacy_epoch) as may_write:
+    async with TOPIC_FORGETS.learning(user_id), PRIVACY_DELETION.writes(user_id, privacy_epoch) as may_write:
         if (
             not may_write
             or withdrawn
-            or (effective_still is not None and not effective_still())
+            or not learning_still()
         ):
             logger.info("reply memory withheld: their data was deleted while it was generated", extra={
                 "user_id": user_id, "subsystem": "privacy",
             })
         else:
             try:
-                await _apply_interaction_learning(context)
+                await _apply_interaction_learning(context, still=learning_still)
             except asyncio.CancelledError:
                 raise
             except (sqlite3.OperationalError, sqlite3.IntegrityError) as exc:
@@ -2738,7 +2946,7 @@ async def get_response(user_id, channel_id, user_message, user, display_name,
             except Exception as exc:
                 _response_error("interaction_learning", exc, request)
 
-            if effective_still is None or effective_still():
+            if learning_still():
                 try:
                     refreshed_user = await _claim_response_progression(context)
                 except asyncio.CancelledError:
@@ -2756,8 +2964,8 @@ async def get_response(user_id, channel_id, user_message, user, display_name,
         _response_error("finalize", exc, request)
         reply = fallback_reply(BOT_NAME, context.recent_replies)
     if not defer_delivery:
-        async with PRIVACY_DELETION.writes(user_id, privacy_epoch) as may_write:
-            if may_write and not withdrawn and (effective_still is None or effective_still()):
+        async with TOPIC_FORGETS.learning(user_id), PRIVACY_DELETION.writes(user_id, privacy_epoch) as may_write:
+            if may_write and not withdrawn and learning_still():
                 await _record_generated_reply_state(user_id, reply, channel_id=channel_id)
     return reply
 
@@ -3477,10 +3685,23 @@ async def status_rotation():
     except discord.HTTPException as exc:
         logger.warning("status rotation Discord failure", extra={"error_category": type(exc).__name__})
 
-async def _deliver_due_reminder(r) -> None:
+async def _deliver_due_reminder(r, epoch=None) -> bool:
     """Send one due reminder. Raises discord.NotFound / Forbidden when it can never be delivered, and other Discord
-    or network errors when it is worth trying again."""
-    u = await bot.fetch_user(r["user_id"])
+    or network errors when it is worth trying again. Returns False, sending nothing, when its owner's data was
+    deleted (epoch: theirs when the reminder was loaded): the deletion removes the reminder itself."""
+    uid = r["user_id"]
+    if epoch is None:
+        epoch = PRIVACY_DELETION.write_epoch(uid)
+    still = _still_for_interaction(uid, epoch=epoch)
+
+    async def current():
+        return still() and await mem.reminder_pending(r["id"]) and still()
+
+    if not still() or await PRIVACY_DELETION.is_pending(uid) or not await current():
+        return False
+    u = await bot.fetch_user(uid)
+    if not await current():
+        return False
     ch = bot.get_channel(r["channel_id"])
     if ch is None:
         # not in the cache (a DM channel never is after a restart): ask Discord; if the channel is gone or closed to
@@ -3489,13 +3710,21 @@ async def _deliver_due_reminder(r) -> None:
             ch = await bot.fetch_channel(r["channel_id"])
         except (discord.NotFound, discord.Forbidden):
             ch = await u.create_dm()
+        if not await current():
+            return False
     scene = describe_scene_state(await mem.get_scene_state(r["channel_id"]))
+    if not await current():
+        return False
     msg = await qai(
         f"Remind {u.display_name} about: '{r['reminder']}'. "
         f"Current channel scene: {scene or 'none'}. Make it feel like a pointed callback, not a sterile alarm. 1-2 sentences.",
         180,
+        still=still,
     )
+    if not await current():
+        return False
     await ch.send(f"{u.mention} {(msg or '').strip() or r['reminder']}")
+    return True
 
 
 @tasks.loop(seconds=30)
@@ -3515,11 +3744,14 @@ async def reminder_checker():
     except sqlite3.Error as exc:
         logger.warning("reminder query failed", extra={"error_category": type(exc).__name__})
         return
+    # taken as soon as they are loaded: a deletion that starts while one is being delivered stops it
+    epochs = {r["user_id"]: PRIVACY_DELETION.write_epoch(r["user_id"]) for r in reminders}
     for r in reminders:
         # A reminder is finished once it is sent or can never be sent; Discord or network trouble leaves it pending
         # for the next pass (it used to be marked done before sending, so a failure lost it)
         try:
-            await _deliver_due_reminder(r)
+            if not await _deliver_due_reminder(r, epochs.get(r["user_id"])):
+                continue  # their data was deleted (with the reminder), or a deletion of theirs is unfinished
         except asyncio.CancelledError:
             raise
         except (discord.Forbidden, discord.NotFound) as exc:
@@ -3593,9 +3825,25 @@ async def _weather_proactive_loop():
             logger.warning("weather candidate query failed", extra={"error_category": type(exc).__name__})
             await asyncio.sleep(1800)
             continue
+        epochs = {
+            candidate["user_id"]: PRIVACY_DELETION.write_epoch(candidate["user_id"])
+            for candidate in candidates
+            if isinstance(candidate, dict) and "user_id" in candidate
+        }
         for candidate in candidates:
             try:
                 if _is_in_quiet_hours(candidate):
+                    continue
+                uid = candidate["user_id"]
+                epoch = epochs.get(uid, PRIVACY_DELETION.write_epoch(uid))
+                still = _still_for_interaction(uid, epoch=epoch)
+                location = candidate["weather_location"]
+
+                async def opted_in(uid=uid, still=still, location=location):
+                    # their data was not deleted and they still want weather for the same place
+                    return still() and await mem.weather_opt_in(uid) == location and still()
+
+                if not still() or await PRIVACY_DELETION.is_pending(uid) or not await opted_in():
                     continue
                 scope = f"user:{candidate['user_id']}"
                 if await mem.phrase_cooldown_remaining(scope, "weather_proactive", 86400):
@@ -3612,7 +3860,12 @@ async def _weather_proactive_loop():
                 significance = significant_weather(data)
                 if not significance:
                     continue
-                if not await mem.consume_phrase(scope, "weather_proactive", 86400):
+                async with PRIVACY_DELETION.writes(uid, epoch) as may_write:
+                    if not may_write or not await opted_in():
+                        continue
+                    if not await mem.consume_phrase(scope, "weather_proactive", 86400):
+                        continue
+                if not await opted_in():
                     continue
                 kind, severe = significance
                 if severe:
@@ -4410,9 +4663,11 @@ async def _resolve_reference(message, interaction):
         return None
     resolved = _cached_reference(message)
     if resolved is not None:
-        return resolved
+        # a reply to a message whose author's data was deleted since is handled as quoting nothing
+        return None if await _written_before_deletion(resolved) else resolved
     try:
-        return await message.channel.fetch_message(reference.message_id)
+        fetched = await message.channel.fetch_message(reference.message_id)
+        return None if await _written_before_deletion(fetched) else fetched
     except asyncio.CancelledError:
         raise
     except (discord.NotFound, discord.Forbidden, discord.HTTPException, asyncio.TimeoutError) as exc:
@@ -5101,6 +5356,15 @@ async def _handle_tedtalk_followup(message, interaction, prepared):
     return True
 
 
+async def _save_pop_quiz(channel_id, user_id, question, answer, material, epoch, still) -> bool:
+    """Store a pop quiz unless their data was deleted while it was prepared. True when it may be asked."""
+    async with PRIVACY_DELETION.writes(user_id, epoch) as may_write:
+        if not may_write or (still is not None and not still()):
+            return False
+        await mem.set_active_trivia(channel_id, user_id, question, answer, f"memory_message:{material['id']}")
+        return still is None or still()
+
+
 async def _handle_optional_character_behavior(message, interaction, prepared):
     try:
         tattletale_line = (
@@ -5118,22 +5382,24 @@ async def _handle_optional_character_behavior(message, interaction, prepared):
                 and await troll.before_reply(message)):
             interaction.select("trolling")
             return True
+        epoch = getattr(interaction, "privacy_epoch", None)
+        still = _still_for_interaction(prepared.user_id, epoch=epoch)
         if (interaction.allows("popquiz", preemptive=True)
                 and eligible_for_silent_judge(prepared.content)
-                and random.random() < .002 and not interaction.trivia):
-            material = await mem.get_quizable_assistant_message(prepared.user_id)
-            if (material and await mem.consume_phrase(
+                and random.random() < .002 and not interaction.trivia
+                and (still is None or still())):
+            material = await mem.get_quizable_assistant_message(prepared.user_id, channel_id=message.channel.id)
+            if (material and (still is None or still()) and await mem.consume_phrase(
                     f"user:{prepared.user_id}", "memory_pop_quiz", 7 * 86400)
                     and interaction.select("popquiz")):
                 words = material["content"].split()
                 cut = min(8, len(words) - 2)
                 prefix, answer = " ".join(words[:cut]), " ".join(words[cut:])
                 question = f"Do you actually listen? Complete this real line I told you: “{prefix} …”"
-                await mem.set_active_trivia(
-                    message.channel.id, prepared.user_id, question, answer,
-                    f"memory_message:{material['id']}",
-                )
-                await message.reply(question)
+                if await _save_pop_quiz(
+                    message.channel.id, prepared.user_id, question, answer, material, epoch, still,
+                ):
+                    await message.reply(question)
                 return True
         typing_key = (message.channel.id, prepared.user_id)
         if (interaction.allows("fake_typing", preemptive=True)
@@ -5149,6 +5415,8 @@ async def _handle_optional_character_behavior(message, interaction, prepared):
                     await asyncio.sleep(random.uniform(
                         FAKE_TYPING_MIN_SECONDS, FAKE_TYPING_MAX_SECONDS,
                     ))
+                if still is not None and not still():
+                    return True  # their data was deleted while he "typed": nothing is sent to them
                 await message.reply(random.choice([
                     "No.", "How compelling.", "I considered it. Briefly.", "k.",
                 ]))
@@ -5599,6 +5867,8 @@ async def _duo_autoplay_loop():
                         continue
                     if interview_mode and candidate.author.id != participant_id:
                         continue
+                    if await _written_before_deletion(candidate):
+                        continue  # written before its author's data was deleted: never answered or reused
                     target_message = candidate
                     break
                 if not target_message:
@@ -6657,15 +6927,23 @@ async def weather_location_text(user_id: int, location: str = None) -> str:
 
 @bot.command(name="popquiz")
 async def popquiz_cmd(ctx):
+    epoch = _privacy_epoch_for(ctx.author.id)
+    still = _still_for_interaction(ctx.author.id, epoch=epoch)
     await _setup(ctx)
+    if not still():
+        return
     if await mem.get_active_trivia(ctx.channel.id):
         await safe_reply(ctx, "There's already a question waiting. Answer it first.")
         return
-    material = await mem.get_quizable_assistant_message(ctx.author.id)
+    material = await mem.get_quizable_assistant_message(ctx.author.id, channel_id=ctx.channel.id)
+    if not still():
+        return
     if not material:
         await safe_reply(ctx, "I haven't said enough worth testing you on yet.")
         return
     allowed = await mem.consume_phrase(f"user:{ctx.author.id}", "memory_pop_quiz", 3 * 86400)
+    if not still():
+        return
     if not allowed:
         await safe_reply(ctx, "No. One examination at a time.")
         return
@@ -6673,8 +6951,8 @@ async def popquiz_cmd(ctx):
     prefix = " ".join(words[: min(8, len(words) - 2)])
     answer = " ".join(words[min(8, len(words) - 2):])
     question = f"Do you actually listen? Complete this real line I told you: “{prefix} …”"
-    await mem.set_active_trivia(ctx.channel.id, ctx.author.id, question, answer, f"memory_message:{material['id']}")
-    await safe_reply(ctx, question)
+    if await _save_pop_quiz(ctx.channel.id, ctx.author.id, question, answer, material, epoch, still):
+        await safe_reply(ctx, question)
 
 
 @bot.command(name="fakewipe")
@@ -6855,6 +7133,26 @@ async def remember_cmd(ctx,*,text:str=None):
         await safe_reply(ctx,"Fine. I'll remember it.")
     except Exception as e: log_error("remember_cmd",e)
 
+def _forget_again_after_learning(user_id, topic):
+    """Learning that outlasted the forget's wait may have written before it saw the forget: once it ends, delete
+    the topic's matches again."""
+    async def again():
+        try:
+            await TOPIC_FORGETS.settled(user_id, timeout=None)
+            await mem.forget_memory_matches(user_id, topic)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log_error("forget_again_after_learning", exc)
+
+    task = asyncio.create_task(again())
+    _FORGET_FOLLOWUPS.add(task)
+    task.add_done_callback(_FORGET_FOLLOWUPS.discard)
+
+
+_FORGET_FOLLOWUPS = set()
+
+
 @bot.command(name="forget")
 async def forget_cmd(ctx,*,topic:str=None):
     try:
@@ -6862,15 +7160,21 @@ async def forget_cmd(ctx,*,topic:str=None):
             await ctx.send(random.choice(["Wipe my memory of you? Press the button.","Gone in an instant. If you're sure."]),view=ResetView(ctx.author.id))
             return
         await _setup(ctx)
+        # Invalidate first: learning under way for an earlier message of theirs (text or voice) writes nothing
+        # more, and is waited for before deleting, so it cannot write the topic back afterwards.
+        TOPIC_FORGETS.begin(ctx.author.id)
+        await VOICE_CONVERSATION.forget_call_lines(ctx.author.id)
+        settled = await TOPIC_FORGETS.settled(ctx.author.id)
         result=await mem.forget_memory_matches(ctx.author.id, topic)
         result["scene"] = await mem.forget_scene_state_matches(ctx.channel.id, topic)
         result["tarot"] = await TAROT_STORE.forget(ctx.author.id, topic)
         await CHAOS.forget(ctx.author.id)
         await VOICE_CONVERSATION.features.forget_user(ctx.author.id)
-        await VOICE_CONVERSATION.forget_call_lines(ctx.author.id)
         await PC.require_forget(ctx.author.id)
         result["world"] = await WORLD.forget(ctx.author.id, topic)
         result.update(await self_store.forget_user_matches(ctx.author.id, topic))
+        if not settled:
+            _forget_again_after_learning(ctx.author.id, topic)
         removed=sum(result.values())
         if removed:
             await safe_reply(ctx,f"Fine. I dropped {removed} matching record{'s' if removed!=1 else ''}.")

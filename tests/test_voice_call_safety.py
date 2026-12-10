@@ -4013,7 +4013,8 @@ def test_deleted_speaker_lines_never_reach_ai_through_another_persons_reply(runt
         seen_contexts = []
 
         async def fake_respond(uid, text, context, **kw):
-            seen_contexts.append((uid, text, context))
+            # everything the reply generator is given: the context and, as its own argument, the call transcript
+            seen_contexts.append((uid, text, context + "\n" + (kw.get("transcript") or "")))
             return "Fine."
 
         try:
@@ -5313,7 +5314,7 @@ def test_make_reply_rebuilds_stale_transcript_after_snapshot_miss_during_upsert_
             session.note_line(2, "My secret appointment is on Tuesday.")
             session.note_line(1, "Scara, what did Pearl just say?")
             transcript, _ = session.call_transcript_snapshot(answering=(1, "Scara, what did Pearl just say?"))
-            extra = f"Voice conversation: spoken dialogue only. VOICE_LENGTH:short\n{transcript}\n "
+            extra = "Voice conversation: spoken dialogue only. "
 
             in_upsert, release_upsert = asyncio.Event(), asyncio.Event()
             real_upsert = memory.upsert_user
@@ -5327,7 +5328,7 @@ def test_make_reply_rebuilds_stale_transcript_after_snapshot_miss_during_upsert_
             memory.upsert_user = paused_upsert
 
             # Case 1: Pearl's deletion completes while make_reply awaits upsert_user and snapshot is absent/purged.
-            task = asyncio.create_task(session.respond(1, "Scara, what did Pearl just say?", extra))
+            task = asyncio.create_task(session.respond(1, "Scara, what did Pearl just say?", extra, transcript=transcript, voice_length="short"))
             await asyncio.wait_for(in_upsert.wait(), 5)
             assert (await deletion.run(2)).complete
             session._transcript_snapshots.clear()  # also simulates eviction/purge
@@ -5341,7 +5342,7 @@ def test_make_reply_rebuilds_stale_transcript_after_snapshot_miss_during_upsert_
             received.clear()
             in_upsert.clear()
             release_upsert.clear()
-            task2 = asyncio.create_task(session.respond(1, "Scara, what did Pearl just say?", extra))
+            task2 = asyncio.create_task(session.respond(1, "Scara, what did Pearl just say?", extra, transcript=transcript, voice_length="short"))
             await asyncio.wait_for(in_upsert.wait(), 5)
             session.active = False
             release_upsert.set()

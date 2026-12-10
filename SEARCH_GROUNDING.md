@@ -116,6 +116,15 @@ Search-result caches are process-only and bounded:
 
 Query cache keys contain a provider name plus a SHA-256 digest of the normalized query, not the user's raw text. Page-cache keys are validated public URLs. No authenticated or private content is fetched or cached. `build_grounding_bundle`, `search_with_fallback`, the search providers (`DuckDuckGoHTMLProvider`, `BraveSearchProvider`), `fetch_public_page`, and `SafeResolver` accept an optional `still` callback (forwarded from `bot._search_for` using the reply's combined privacy and voice-session speaker-epoch validity check) and recheck it immediately before every provider attempt, every provider endpoint retry (such as DuckDuckGo HTML→Lite), URL/DNS validation, and every public-page request and redirect hop so a withdrawn query or page retrieval stops immediately once deletion or topic-forget starts. In voice calls, unpunctuated `and` before a singular statement uses a three-outcome decision: keep whole only for joined capitalized names before the verb (with no `to <word>`, judging verbs in lowercase), cut when the preceding question already contains a verb or `to <word>` infinitive, and otherwise search nothing and ask what to look up (`SEARCH_UNCLEAR`) rather than guessing or truncating.
 
+A voice "look up …" request is cut before a remark joined by an unpunctuated "and" when what follows has a subject
+(one person or several joined by "and") and a verb: an auxiliary or modal in any form (negated ones included), a known
+verb, an irregular past form, a lowercase `-ed` word, or an object pronoun ("and Pearl tested positive", "and Pearl and
+Pat are at the clinic", "and Pearl can't go home"). A bare noun phrase is not a remark ("and Osaka in May"). When the
+question before "and" has capitals that carry no information (all caps, or "Where Is Kyoto"), it is judged as
+lowercase; when the parser cannot tell joined names from a remark ("when cats and dogs was released", "WHEN WILL AND
+JADA MET"), nothing is searched and he asks what to look up. A remark whose only verb is an unlisted `-s` form after a
+name ("and Pearl smokes") cannot be told from a plural noun ("and Osaka hotels") and is not cut.
+
 ## Error handling and observability
 
 Cancellation always propagates. Other failures are categorized as timeout, network/DNS, HTTP, parser, security rejection, unsupported content type, response-too-large, or unexpected. Provider fallback and partial source success continue where possible.

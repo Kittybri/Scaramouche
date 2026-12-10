@@ -117,7 +117,7 @@ class PersistenceTests(unittest.IsolatedAsyncioTestCase):
         async with aiosqlite.connect(self.memory.db_path) as db:
             await db.execute("UPDATE messages SET ts=ts-7200 WHERE user_id=2")
             await db.commit()
-        material = await self.memory.get_quizable_assistant_message(2)
+        material = await self.memory.get_quizable_assistant_message(2, channel_id=22)
         self.assertIsInstance(material["id"], int)
         await self.memory.set_active_trivia(22, 2, "q", "a", f"memory_message:{material['id']}")
         async with aiosqlite.connect(self.memory.db_path) as db:

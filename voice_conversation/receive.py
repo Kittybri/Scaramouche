@@ -64,8 +64,11 @@ def check_dependencies():
 
 
 class ReceiveBackend:
-    def __init__(self, participants, size=128):
+    def __init__(self, participants, size=128, privacy_state=None):
         self.participants = participants
+        # privacy_state(uid) -> (deletion epoch, deletion running): read for each frame as it arrives, on the receive
+        # thread, so audio waiting in the queue keeps the state it was spoken in however late it is processed
+        self.privacy_state = privacy_state
         self.frames = queue.Queue(maxsize=size)
         self.metrics = Counter()
         self.last_valid = time.monotonic()
@@ -87,11 +90,18 @@ class ReceiveBackend:
         if len(pcm) != 3840:
             self.metrics["malformed_pcm"] += 1
             return
+        privacy = None
+        if self.privacy_state is not None:
+            try:
+                privacy = self.privacy_state(member.id)
+            except Exception:
+                self.metrics["privacy_state_failures"] += 1
+                return  # unknown privacy state: the frame is not kept
         self.metrics["pcm_frames"] += 1
         self.metrics["rms_peak"] = max(self.metrics["rms_peak"], audioop.rms(pcm, 2))
         self.last_valid = time.monotonic()
         try:
-            self.frames.put_nowait((member.id, pcm, self.last_valid))
+            self.frames.put_nowait((member.id, pcm, self.last_valid, privacy))
         except queue.Full:
             self.metrics["dropped_frames"] += 1
 

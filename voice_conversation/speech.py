@@ -114,7 +114,7 @@ class Segmenter:
         self.privacy_state = privacy_state
         self.metrics = Counter()
 
-    def feed(self, uid, pcm, now=None):
+    def feed(self, uid, pcm, now=None, privacy=None):
         now = time.monotonic() if now is None else now
         if len(pcm) != 3840:
             return None, 0
@@ -127,14 +127,15 @@ class Segmenter:
             if not speech or len(self.users) >= self.limits.participants:
                 return None, 0
             s = self.users[uid] = Segment(start=now, recent=deque(maxlen=max(1, self.limits.end_ms // 20)))
-            if self.privacy_state is not None:
-                p_epoch, deleting = self.privacy_state(uid)
-                s.privacy_epoch = p_epoch
-                s.during_deletion = bool(deleting)
-        elif self.privacy_state is not None:
-            p_epoch, deleting = self.privacy_state(uid)
+        # privacy: (deletion epoch, deletion running) when this frame was received; else asked now
+        if privacy is None and self.privacy_state is not None:
+            privacy = self.privacy_state(uid)
+        if privacy is not None:
+            p_epoch, deleting = privacy
             if s.privacy_epoch is None:
                 s.privacy_epoch = p_epoch
+            elif p_epoch is not None and p_epoch != s.privacy_epoch:
+                deleting = True  # a deletion happened while they were speaking
             if deleting:
                 s.during_deletion = True
         s.last = now

@@ -1600,6 +1600,17 @@ class Memory:
             await db.execute("UPDATE users SET weather_location=? WHERE user_id=?", ((location or "")[:160], user_id))
             await db.commit()
 
+    async def weather_opt_in(self, user_id: int) -> str | None:
+        """Their weather location while they still get proactive weather, else None (opted out or deleted)."""
+        async with aiosqlite.connect(self.db_path, timeout=15.0) as db:
+            async with db.execute(
+                "SELECT weather_location FROM users WHERE user_id=? AND proactive=1 "
+                "AND weather_location IS NOT NULL AND weather_location<>''",
+                (user_id,),
+            ) as cur:
+                row = await cur.fetchone()
+        return row[0] if row else None
+
     async def get_weather_candidates(self, limit: int = 20) -> list[dict]:
         async with aiosqlite.connect(self.db_path, timeout=15.0) as db:
             async with db.execute(
@@ -1815,15 +1826,18 @@ class Memory:
                 rows = await cur.fetchall()
         return [row[0] for row in rows if row and row[0]]
 
-    async def get_quizable_assistant_message(self, user_id: int, *, min_age_seconds: int = 3600) -> dict | None:
-        """Return provenance-backed material suitable for a memory quiz."""
+    async def get_quizable_assistant_message(
+        self, user_id: int, *, channel_id: int, min_age_seconds: int = 3600,
+    ) -> dict | None:
+        """Return provenance-backed material suitable for a memory quiz: only a line he said in this channel, so a
+        quiz never repeats something from another channel or a DM where everyone here can read it."""
         cutoff = time.time() - max(0, min_age_seconds)
         async with aiosqlite.connect(self.db_path, timeout=15.0) as db:
             async with db.execute(
-                "SELECT id,content,ts FROM messages WHERE user_id=? AND role='assistant' "
+                "SELECT id,content,ts FROM messages WHERE user_id=? AND channel_id=? AND role='assistant' "
                 "AND (bot_name=? OR bot_name IS NULL) AND ts<=? AND LENGTH(content) BETWEEN 35 AND 400 "
                 "AND content NOT LIKE '[%' ORDER BY ts DESC LIMIT 20",
-                (user_id, self.bot_name, cutoff),
+                (user_id, channel_id, self.bot_name, cutoff),
             ) as cur:
                 rows = await cur.fetchall()
         for row in rows:
@@ -2081,6 +2095,12 @@ class Memory:
             async with db.execute("SELECT id,user_id,channel_id,reminder FROM reminders WHERE due_ts<=? AND done=0", (time.time(),)) as cur:
                 rows = await cur.fetchall()
         return [{"id":r[0],"user_id":r[1],"channel_id":r[2],"reminder":r[3]} for r in rows]
+
+    async def reminder_pending(self, reminder_id: int) -> bool:
+        """Whether this reminder still exists and is unsent: a deletion of its owner removes it."""
+        async with aiosqlite.connect(self.db_path, timeout=15.0) as db:
+            async with db.execute("SELECT 1 FROM reminders WHERE id=? AND done=0", (reminder_id,)) as cur:
+                return bool(await cur.fetchone())
 
     async def mark_reminder_done(self, reminder_id: int):
         async with aiosqlite.connect(self.db_path, timeout=15.0) as db:

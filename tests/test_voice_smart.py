@@ -153,7 +153,7 @@ def test_the_reply_knows_what_everyone_said_aloud():
         contexts = []
 
         async def respond(uid, text, context, **kw):
-            contexts.append(context)
+            contexts.append(kw.get("transcript") or "")   # the call transcript comes as its own argument
             return "Hmph. Fine."
 
         s = make_session(respond=respond)
@@ -360,13 +360,13 @@ def test_what_counts_as_half_a_sentence(line, unfinished):
 def test_a_story_is_allowed_to_be_longer(text, mode):
     async def check():
         contexts = []
-        s = make_session(respond=AsyncMock(side_effect=lambda uid, t, c, **kw: contexts.append(c) or "Fine."))
+        s = make_session(respond=AsyncMock(side_effect=lambda uid, t, c, **kw: contexts.append(kw) or "Fine."))
         s.active = True
         await s.answer(1, text, s.generation, s.epochs[1])
         if mode:
-            assert "VOICE_LENGTH:story" in contexts[0] and s.metrics["story_replies"] == 1
+            assert contexts[0]["voice_length"] == "story" and s.metrics["story_replies"] == 1
         else:
-            assert "VOICE_LENGTH:story" not in contexts[0] and s.metrics["story_replies"] == 0
+            assert contexts[0]["voice_length"] != "story" and s.metrics["story_replies"] == 0
 
     asyncio.run(check())
 
@@ -385,7 +385,7 @@ def test_whatever_the_model_writes_he_stops_at_the_limit(monkeypatch, text, draw
         await s.answer(1, text, s.generation, s.epochs[1])
         spoken = " ".join(said)
         assert len(spoken) <= SPOKEN_LIMITS[mode] and spoken.endswith(".")
-        assert f"VOICE_LENGTH:{mode}" in s.respond.await_args.args[2]
+        assert s.respond.await_args.kwargs["voice_length"] == mode
 
     asyncio.run(check())
     assert SPOKEN_LIMITS == {"short": 300, "long": 600, "story": 1400}   # about 20, 40 and 95 seconds of speech
@@ -483,8 +483,8 @@ def test_the_reply_pipeline_is_told_it_is_a_voice_call(monkeypatch):
             assert session.stt.keys == ["test", "second-key"]
             session.note_line(1, "earlier")
             transcript = session.call_transcript(answering=(1, "hello"))
-            extra = f"Voice conversation: spoken dialogue only. Short. VOICE_LENGTH:short\n{transcript}\n  "
-            await session.respond(1, "hello", extra)
+            extra = "Voice conversation: spoken dialogue only. Short.  "
+            await session.respond(1, "hello", extra, transcript=transcript, voice_length="short")
             kwargs = service.respond.await_args.kwargs
             assert kwargs["voice_call"] == {
                 "length": "short",
@@ -821,6 +821,20 @@ def test_an_unclear_look_it_up_reaches_him_as_a_question_to_ask(runtime, monkeyp
     ("Look up how many games the Bulls and Lakers won", "how many games the Bulls and Lakers won"),
     ("Look up when the warriors and lakers met", None),
     ("Look up when romeo and juliet was published", None),
+    # ASTRA's review of 48bdd71 (#5): a remark after "and" whose verb is not a listed singular one, two people joined
+    # by "and", a negated modal, and capitalization that carries no information
+    ("Look up where to eat in Kyoto and Pearl tested positive", "where to eat in Kyoto"),
+    ("Look up where to eat in Kyoto and Pearl broke her arm", "where to eat in Kyoto"),
+    ("Look up where to eat in Kyoto and Pearl just checked into rehab", "where to eat in Kyoto"),
+    ("Look up when to visit Rome and Anna starts chemo tomorrow", "when to visit Rome"),
+    ("Look up where to eat in Kyoto and Pearl and Pat are at the clinic", "where to eat in Kyoto"),
+    ("Look up when the last train is and Pearl can't go home", "when the last train is"),
+    ("Look up Where Is Kyoto and Pearl is in rehab", "Where Is Kyoto"),
+    ("Look up WHERE IS OSAKA AND PEARL IS AT THE HOSPITAL", "WHERE IS OSAKA"),
+    ("Look up when cats and dogs was released", None),   # not truncated to "when cats": he asks
+    # and what must stay whole
+    ("Look up flights to Kyoto and Osaka in May", "flights to Kyoto and Osaka in May"),
+    ("Look up when Will and Grace aired", "when Will and Grace aired"),
 ])
 def test_look_it_up_never_searches_a_remark_about_someone_else(runtime, monkeypatch, message, query):
     _, search = _enriched(runtime, monkeypatch, message, {"length": "long", "transcript": ""})

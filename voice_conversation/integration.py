@@ -594,8 +594,14 @@ class VoiceConversation:
                     "Live voice needs Groq STT credentials and FFmpeg configured on the host.",
                 )
                 return
+            def received_privacy(uid):
+                # read on the receive thread for each frame: plain counters, no await, no lock
+                privacy = self.privacy
+                return (privacy.write_epoch(uid), bool(privacy.deleting(uid))) if privacy else None
+
             backend = ReceiveBackend(
-                lambda: session.participants if session else frozenset()
+                lambda: session.participants if session else frozenset(),
+                privacy_state=received_privacy,
             )
             vc = None
             try:
@@ -604,7 +610,9 @@ class VoiceConversation:
                 self.clients[ctx.guild.id] = vc
                 await prepare_level_options()  # the one-time FFmpeg check, off the event loop
 
-                async def respond(uid, text, extra, *, still=None, on_contributors=None):
+                async def respond(
+                    uid, text, extra, *, still=None, on_contributors=None, transcript=None, voice_length=None,
+                ):
                     if still is None:
                         spk_epoch = session.epochs[uid]
                         still = lambda: (
@@ -618,6 +626,7 @@ class VoiceConversation:
                     if not privacy:
                         return await make_reply(
                             uid, text, extra, None, still=still, on_contributors=on_contributors,
+                            transcript=transcript, voice_length=voice_length,
                         )
                     epoch = privacy.write_epoch(uid)
                     # Making this reply counts as one write for their deletion, as answering a text message does:
@@ -629,9 +638,12 @@ class VoiceConversation:
                             return ""
                         return await make_reply(
                             uid, text, extra, epoch, still=still, on_contributors=on_contributors,
+                            transcript=transcript, voice_length=voice_length,
                         )
 
-                async def make_reply(uid, text, extra, epoch, *, still=None, on_contributors=None):
+                async def make_reply(
+                    uid, text, extra, epoch, *, still=None, on_contributors=None, transcript=None, voice_length=None,
+                ):
                     privacy = self.privacy
                     member = ctx.guild.get_member(uid)
                     if not member or uid not in session.participants or (still is not None and not still()):
@@ -647,11 +659,11 @@ class VoiceConversation:
                     voice_call = None
                     transcript_guard = None
                     created_digests = set()
-                    marker = re.search(r"\s*VOICE_LENGTH:(short|long|story)", extra or "")
                     try:
-                        if marker:
-                            block = re.search(r"CALL_TRANSCRIPT_BEGIN.*?CALL_TRANSCRIPT_END", extra, re.S)
-                            transcript_text = block.group(0) if block else ""
+                        # The session passes the reply length and the call transcript as arguments; nothing is
+                        # searched for in extra, which can hold names and speech.
+                        if voice_length in {"short", "long", "story"}:
+                            transcript_text = transcript or ""
                             if transcript_text:
                                 if (
                                     not session.active
@@ -701,11 +713,8 @@ class VoiceConversation:
                                 transcript_guard = (_contributors_ok, _rebuild_transcript)
                             elif on_contributors is not None:
                                 on_contributors({})
-                            voice_call = {"length": marker.group(1), "transcript": transcript_text}
-                            extra = extra.replace(marker.group(0), "")
-                            if block:
-                                extra = extra.replace(block.group(0), "")
-                            extra = " ".join(extra.split())
+                            voice_call = {"length": voice_length, "transcript": transcript_text}
+                            extra = " ".join((extra or "").split())
                         reply = await self.respond(
                             uid,
                             channel.id,

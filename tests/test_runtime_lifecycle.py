@@ -294,6 +294,7 @@ def test_weather_candidate_failure_does_not_block_next_candidate(monkeypatch):
         phrase_cooldown_remaining=AsyncMock(return_value=0),
         get_user_last_channel=AsyncMock(return_value=9),
         consume_phrase=AsyncMock(return_value=True),
+        weather_opt_in=AsyncMock(return_value="San Jose"),
     )
     monkeypatch.setattr(runtime, "mem", memory)
     monkeypatch.setattr(runtime.bot, "wait_until_ready", AsyncMock())
@@ -343,6 +344,7 @@ def test_one_reminder_failure_does_not_block_the_next(monkeypatch):
     memory = SimpleNamespace(
         get_due_reminders=AsyncMock(return_value=reminders),
         get_scene_state=AsyncMock(return_value=None),
+        reminder_pending=AsyncMock(return_value=True),
         mark_reminder_done=AsyncMock(),
     )
     monkeypatch.setattr(runtime, "mem", memory)
