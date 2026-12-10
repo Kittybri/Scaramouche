@@ -425,12 +425,12 @@ def _live_session(script, replies):
         heard.append(text)
         return text
 
-    async def respond(uid, text, context):
+    async def respond(uid, text, context, **kw):
         replies.append(text)
         return "Listen closely. " * 8
 
     s = make_session(stt=NS(transcribe=transcribe), playback=_Player(), respond=respond,
-                     synthesize=AsyncMock(side_effect=lambda uid, text: b"x" * 1500))
+                     synthesize=AsyncMock(side_effect=lambda uid, text, **kw: b"x" * 1500))
     return s, heard
 
 

@@ -604,28 +604,41 @@ class VoiceConversation:
                 self.clients[ctx.guild.id] = vc
                 await prepare_level_options()  # the one-time FFmpeg check, off the event loop
 
-                async def respond(uid, text, extra):
+                async def respond(uid, text, extra, *, still=None, on_contributors=None):
+                    if still is None:
+                        spk_epoch = session.epochs[uid]
+                        still = lambda: (
+                            session.active
+                            and uid in session.participants
+                            and session.epochs[uid] == spk_epoch
+                        )
+                    if not still():
+                        return ""
                     privacy = self.privacy
                     if not privacy:
-                        return await make_reply(uid, text, extra, None)
+                        return await make_reply(
+                            uid, text, extra, None, still=still, on_contributors=on_contributors,
+                        )
                     epoch = privacy.write_epoch(uid)
                     # Making this reply counts as one write for their deletion, as answering a text message does:
                     # a deletion that starts meanwhile waits for it, or deletes again once it is done. Held up in
                     # upsert_user, a reply used to make their account again after the deletion had finished.
                     async with privacy.writes(uid, epoch) as admitted:
-                        if not admitted or await privacy.is_pending(uid):
+                        if not admitted or not still() or await privacy.is_pending(uid) or not still():
                             # as in text chat: while their deletion is unfinished nothing new is made or saved for them
                             return ""
-                        return await make_reply(uid, text, extra, epoch)
+                        return await make_reply(
+                            uid, text, extra, epoch, still=still, on_contributors=on_contributors,
+                        )
 
-                async def make_reply(uid, text, extra, epoch):
+                async def make_reply(uid, text, extra, epoch, *, still=None, on_contributors=None):
                     privacy = self.privacy
                     member = ctx.guild.get_member(uid)
-                    if not member or uid not in session.participants:
+                    if not member or uid not in session.participants or (still is not None and not still()):
                         return ""
                     await self.mem.upsert_user(uid, str(member), member.display_name)
                     user = await self.mem.get_user(uid) or {}
-                    if not session.active or uid not in session.participants:
+                    if not session.active or uid not in session.participants or (still is not None and not still()):
                         return ""
                     if privacy and (privacy.deleting(uid) or privacy.write_epoch(uid) != epoch):
                         return ""  # deleted meanwhile: their words no longer go on to the reply generator
@@ -633,77 +646,119 @@ class VoiceConversation:
                     # reply pipeline then answers as speech instead of as a text-chat message.
                     voice_call = None
                     transcript_guard = None
+                    created_digests = set()
                     marker = re.search(r"\s*VOICE_LENGTH:(short|long|story)", extra or "")
-                    if marker:
-                        block = re.search(r"CALL_TRANSCRIPT_BEGIN.*?CALL_TRANSCRIPT_END", extra, re.S)
-                        transcript_text = block.group(0) if block else ""
-                        if transcript_text:
-                            if not session.active or uid not in session.participants:
-                                return ""
-                            snap_info = session._transcript_snapshots.get(transcript_text)
-                            if snap_info is not None:
-                                contributors, answering = snap_info
-                                if not session._contributors_current(contributors):
-                                    transcript_text, contributors = session.call_transcript_snapshot(answering=answering)
-                            else:
-                                answering = (uid, text)
-                                transcript_text, contributors = session.call_transcript_snapshot(answering=answering)
-                            state = {"contributors": contributors}
+                    try:
+                        if marker:
+                            block = re.search(r"CALL_TRANSCRIPT_BEGIN.*?CALL_TRANSCRIPT_END", extra, re.S)
+                            transcript_text = block.group(0) if block else ""
+                            if transcript_text:
+                                if (
+                                    not session.active
+                                    or uid not in session.participants
+                                    or (still is not None and not still())
+                                ):
+                                    return ""
+                                digest = session._transcript_digest(transcript_text)
+                                snap_info = session._transcript_snapshots.get(digest)
+                                if snap_info is not None:
+                                    created_digests.add(digest)
+                                    contributors = snap_info["contributors"]
+                                    if not session._contributors_current(contributors):
+                                        transcript_text, contributors = session.call_transcript_snapshot(
+                                            answering=(uid, text)
+                                        )
+                                        if transcript_text:
+                                            created_digests.add(session._transcript_digest(transcript_text))
+                                else:
+                                    transcript_text, contributors = session.call_transcript_snapshot(
+                                        answering=(uid, text)
+                                    )
+                                    if transcript_text:
+                                        created_digests.add(session._transcript_digest(transcript_text))
+                                if on_contributors is not None:
+                                    on_contributors(contributors)
+                                state = {"contributors": contributors}
 
-                            def _contributors_ok():
-                                return session._contributors_current(state["contributors"])
+                                def _contributors_ok():
+                                    return session._contributors_current(state["contributors"])
 
-                            def _rebuild_transcript():
-                                if not session.active or uid not in session.participants:
-                                    return None
-                                rebuilt, fresh = session.call_transcript_snapshot(answering=answering)
-                                state["contributors"] = fresh
-                                return rebuilt
+                                def _rebuild_transcript():
+                                    if (
+                                        not session.active
+                                        or uid not in session.participants
+                                        or (still is not None and not still())
+                                    ):
+                                        return None
+                                    rebuilt, fresh = session.call_transcript_snapshot(answering=(uid, text))
+                                    if rebuilt:
+                                        created_digests.add(session._transcript_digest(rebuilt))
+                                    state["contributors"] = fresh
+                                    if on_contributors is not None:
+                                        on_contributors(fresh)
+                                    return rebuilt
 
-                            transcript_guard = (_contributors_ok, _rebuild_transcript)
-                        voice_call = {"length": marker.group(1), "transcript": transcript_text}
-                        extra = extra.replace(marker.group(0), "")
-                        if block:
-                            extra = extra.replace(block.group(0), "")
-                        extra = " ".join(extra.split())
-                    return await self.respond(
-                        uid,
-                        channel.id,
-                        text,
-                        user,
-                        member.display_name,
-                        member.mention,
-                        extra_context=extra,
-                        is_owner=uid == self.owner_id,
-                        channel_obj=channel,
-                        is_dm=False,
-                        defer_delivery=True,
-                        **({"voice_call": voice_call} if voice_call else {}),
-                        **({"privacy_epoch": epoch} if privacy else {}),
-                        **({"transcript_guard": transcript_guard} if transcript_guard else {}),
-                    )
+                                transcript_guard = (_contributors_ok, _rebuild_transcript)
+                            elif on_contributors is not None:
+                                on_contributors({})
+                            voice_call = {"length": marker.group(1), "transcript": transcript_text}
+                            extra = extra.replace(marker.group(0), "")
+                            if block:
+                                extra = extra.replace(block.group(0), "")
+                            extra = " ".join(extra.split())
+                        reply = await self.respond(
+                            uid,
+                            channel.id,
+                            text,
+                            user,
+                            member.display_name,
+                            member.mention,
+                            extra_context=extra,
+                            is_owner=uid == self.owner_id,
+                            channel_obj=channel,
+                            is_dm=False,
+                            defer_delivery=True,
+                            **({"voice_call": voice_call} if voice_call else {}),
+                            **({"privacy_epoch": epoch} if privacy else {}),
+                            **({"transcript_guard": transcript_guard} if transcript_guard else {}),
+                            **({"still": still} if still is not None else {}),
+                        )
+                        if still is not None and not still():
+                            return ""
+                        if privacy and (privacy.deleting(uid) or privacy.write_epoch(uid) != epoch):
+                            return ""
+                        if transcript_guard is not None and not transcript_guard[0]():
+                            return ""
+                        return reply
+                    finally:
+                        for digest in created_digests:
+                            session._drop_transcript_snapshot(digest)
 
-                async def synthesize(uid, text):
+                async def synthesize(uid, text, *, still=None):
                     privacy = self.privacy
                     # The session calls this only while the answer it voices is current, their deletion epoch
                     # included (checked once the voice provider was free), so this is the epoch the answer began at.
                     epoch = privacy.write_epoch(uid) if privacy else None
+                    if still is not None and not still():
+                        return None
                     # read only: voicing a line never makes their profile (paused here while their deletion
                     # finished, it made their preferences row again)
                     user = await self.mem.get_user(uid, read_only=True) or {}
+                    if still is not None and not still():
+                        return None
                     if privacy and (privacy.deleting(uid) or privacy.write_epoch(uid) != epoch):
                         return None  # their deletion started meanwhile: nothing more is voiced for them
+
+                    def tts_still():
+                        if still is not None and not still():
+                            return False
+                        if privacy and (privacy.deleting(uid) or privacy.write_epoch(uid) != epoch):
+                            return False
+                        return True
+
                     return await self.tts(
                         text, user.get("mood", 0), user, voice_key=uid,
-                        **(
-                            {
-                                "still": lambda: (
-                                    not privacy.deleting(uid) and privacy.write_epoch(uid) == epoch
-                                )
-                            }
-                            if privacy
-                            else {}
-                        ),
+                        **({"still": tts_still} if (privacy or still is not None) else {}),
                     )
 
                 async def mood_of(uid):
@@ -717,7 +772,9 @@ class VoiceConversation:
                     if self.on_spoken:
                         await self.on_spoken(uid, text)
 
-                async def remember(uid, text, *, privacy_epoch=None):
+                async def remember(uid, text, *, privacy_epoch=None, still=None):
+                    if still is not None and not still():
+                        return
                     if not self.privacy:
                         await save_spoken(uid, text)
                         return
@@ -725,7 +782,11 @@ class VoiceConversation:
                     async with self.privacy.writes(uid, epoch) as may_write:
                         if not may_write:
                             return
+                        if still is not None and not still():
+                            return
                         if await self.privacy.is_pending(uid):
+                            return
+                        if still is not None and not still():
                             return
                         if self.privacy.deleting(uid) or self.privacy.write_epoch(uid) != epoch:
                             return

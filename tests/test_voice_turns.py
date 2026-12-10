@@ -135,7 +135,7 @@ def test_after_he_asks_something_a_yes_is_answered():
 def test_his_memory_label_is_never_spoken():
     async def check():
         said = []
-        s = make_session(synthesize=AsyncMock(side_effect=lambda uid, text: said.append(text) or b"a"),
+        s = make_session(synthesize=AsyncMock(side_effect=lambda uid, text, **kw: said.append(text) or b"a"),
                          respond=AsyncMock(return_value="[voice spoken] [voice spoken], you have some nerve. Fine."))
         s.active = True
         await s.answer(1, "hello", s.generation, s.epochs[1])

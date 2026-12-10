@@ -199,13 +199,19 @@ noon", "the weather, Pearl lives in Kyoto", "the weather in Kyoto, and Pearl's s
 mom is at the hospital", "pharmacies in Kyoto and Pearl is at the hospital", "pharmacies in Kyoto and Pearl's mom is at the hospital", "when the pharmacy opens and Pearl is at the hospital", "the weather, by the way she's at the hospital", "tomorrow's weather
 because I'm going out", "the weather so I know what to wear"), and at a refusal, also a polite one ("the weather,
 please don't include my address"), but not inside a number or a name ("3.5 miles", "Seattle, Washington"), at an
-unpunctuated "and" joining two named subjects of one question before its verb (no listed verb or lowercase 4+ letter
-`-s`/`-es`/`-ed` word outside determiner/quantifier phrases before "and", and a capitalized name directly before "and":
-"when Romeo and Juliet was published",
+unpunctuated "and" joining two capitalized subject names of one question before its verb (after an optional
+`many`/`much <noun>` for "how many"/"how much", the text between the question opener and "and" consists only of
+determiners and capitalized words with no `to <word>`, judging verbs only in lowercase so capitalized "Will", "May",
+or "Mark" stay names: "when Will and Jada met", "when Bonnie and Clyde met", "when Pride and Prejudice was published",
+"how many games the Bulls and Lakers won", "when Romeo and Juliet was published",
 "when Tom and Jerry was created", "when Taylor Swift and Travis Kelce met", "how many games the Lakers and Celtics
 won last year", "who Simon and Garfunkel was", "where Lewis and Clark went", "whether Ben and Jerry's is open",
-"when the Beatles and the Stones toured"; ambiguous lowercase subjects and unlisted verbs such as "when the bakery bakes
-and Pearl is at the hospital" or "when the kids and Pearl was at the park" fall toward cutting), or at a
+"when the Beatles and the Stones toured"; a complete clause before "and" containing a lowercase auxiliary/list verb,
+a `to <word>` infinitive such as "where to eat in Kyoto" / "where to buy medicine in Kyoto" / "where to find a pharmacy
+in Kyoto" / "how to reach Kyoto", or a lowercase 4+-letter `-s`/`-es`/`-ed` word outside a determiner/quantifier
+phrase cuts as before; anything else is ambiguous—such as "when the warriors and lakers met", "when romeo and juliet
+was published", "when the kids and Pearl was at the park", or "when the tulips bloom and Pearl is at the hospital"—and
+searches nothing while asking what to look up instead of guessing or truncating), or at a
 compound query or question ("flights to Kyoto and Osaka", "how big Tokyo and Osaka are", "the weather in Kyoto and what's on in Osaka", "the movie and what's in it"); his name is not part of it ("Look up the weather, Scara"). The
 subject of "look it up" is cut the same way, and his name alone is no subject ("Scara, my appointment is at noon. Look
 it up." asks what to look up). A search they call off is not made ("Look up the weather in Kyoto. Actually, don't
@@ -256,17 +262,28 @@ warning).
 Privacy deletion and `!forget` also remove that person's lines from any live call transcript, cancel their queued
 arrival greetings, and drop speech of
 theirs still queued or being transcribed, and a warning he still owed them, so it cannot come back after the
-deletion. When an utterance is accepted (`enqueue`), the session synchronously records whether a deletion of that
-speaker is already running along with their session speaker epoch and privacy write epoch, and carries one shared
-`still` callback through transcription (including backup-key rotation and continuation audio), feature handling, and
-reply generation/memory saves (`remember`). Speech accepted while a deletion is running is discarded before entering
-the call transcript or features even if transcription finishes after the deletion completes (spoken stop and leave
-controls still work). A reply's call transcript records the session speaker epoch and privacy write epoch of every
-contributing speaker (purged from `_transcript_snapshots` on `forget_lines` / `forget_speaker` so deleted words never
-linger in RAM); right before calling the reply generator (and on every provider retry or key rotation, or if a
+deletion. From the very first captured audio frame of a segment, the segmenter/session records the speaker's privacy
+write epoch and marks the segment if a deletion of that speaker is running on any frame fed into it, carrying both onto
+the `Utterance` and into `enqueue` (without overwriting them on queue) alongside the session speaker epoch, and carries
+one shared `still` callback through transcription (including backup-key rotation and continuation audio), feature
+handling, and reply generation/synthesis/playback/memory saves (`remember`). Speech captured during a running deletion
+or whose privacy write epoch changed since its first frame is discarded before entering the call transcript or features
+even if the deletion completes during the 600 ms silence gap before `enqueue` or during transcription (spoken stop and
+leave controls still work). A reply's call transcript metadata in `_transcript_snapshots` keeps no spoken text at all
+(it stores only contributor epochs, the answering uid, and the oldest line timestamp, keyed by the SHA-256 digest of the
+transcript, purged on `forget_lines`/`forget_speaker`, dropped when lines expire on `prune_call_log`, and dropped when
+the reply finishes). Right before calling the reply generator (and on every provider retry or key rotation, or if a
 transcript block's snapshot lookup misses in `make_reply`), if any contributor's epochs changed or the snapshot is
-missing, the transcript is rebuilt from the current call log without their lines (or the reply is
-withdrawn fail-closed if the session stopped, the speaker left, or rebuilding is no longer possible). After the pending-deletion check (and after feature routing or `feature_router.permit`), the session
+missing, the transcript is rebuilt from the current call log without their lines (or the reply is withdrawn fail-closed
+if the session stopped, the speaker left, or rebuilding is no longer possible). The reply pipeline also carries the
+requester's session speaker-epoch validity callback from `Session.answer` through `make_reply` into `get_response`, so
+`!forget <topic>` (`forget_call_lines`) during a live voice reply blocks provider calls and SQLite writes too. After
+generation completes, and again before speech synthesis (and inside the TTS worker), before each piece is played, and
+before `note_line`, `remember`, and the `bot_spoken` feature event, the session checks that every contributor of the
+**final** transcript the generator actually used is still current (unchanged session speaker epoch and privacy write
+epoch, no deletion running) and discards the answer fail-closed if not (a contributor removed by an in-generator rebuild
+does not discard a clean answer, while any contributor remaining in the rebuilt transcript is still checked). After the
+pending-deletion check (and after feature routing or `feature_router.permit`), the session
 rechecks that it is still active, the speaker is still enrolled, and neither their speaker epoch nor privacy write
 epoch changed before adding lines to the call transcript, invoking features, or playing audio. If the pending-deletion
 lookup hits a database error, the transcription worker fails closed (drops that utterance, records a bounded

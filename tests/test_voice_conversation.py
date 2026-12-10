@@ -231,7 +231,7 @@ def test_stale_work_and_partial_memory(stage):
     async def check():
         entered, release = asyncio.Event(), asyncio.Event()
 
-        async def delayed(*args):
+        async def delayed(*args, **kwargs):
             entered.set()
             await release.wait()
             return (
@@ -354,7 +354,7 @@ def test_interruption_ack_speaks_before_full_reply_finishes():
     async def check():
         llm_started, release_llm = asyncio.Event(), asyncio.Event()
 
-        async def slow_answer(*args):
+        async def slow_answer(*args, **kwargs):
             llm_started.set()
             await release_llm.wait()
             return "The actual answer."
@@ -411,7 +411,7 @@ def test_slow_interruption_ack_falls_back_without_blocking_full_answer(monkeypat
     monkeypatch.setattr("voice_conversation.session._INTERRUPT_ACK_TTS_TIMEOUT", 0.01)
 
     async def check():
-        async def slow_synthesis(_uid, _text):
+        async def slow_synthesis(_uid, _text, **kwargs):
             await asyncio.sleep(0.04)
             return b"audio"
 

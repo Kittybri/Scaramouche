@@ -152,7 +152,7 @@ def test_the_reply_knows_what_everyone_said_aloud():
     async def check():
         contexts = []
 
-        async def respond(uid, text, context):
+        async def respond(uid, text, context, **kw):
             contexts.append(context)
             return "Hmph. Fine."
 
@@ -251,7 +251,7 @@ def _talk(monkeypatch, events, window=None):
     async def run():
         answered = []
 
-        async def respond(uid, text, context):
+        async def respond(uid, text, context, **kw):
             answered.append((uid, text))
             return "Hmph."
 
@@ -360,7 +360,7 @@ def test_what_counts_as_half_a_sentence(line, unfinished):
 def test_a_story_is_allowed_to_be_longer(text, mode):
     async def check():
         contexts = []
-        s = make_session(respond=AsyncMock(side_effect=lambda uid, t, c: contexts.append(c) or "Fine."))
+        s = make_session(respond=AsyncMock(side_effect=lambda uid, t, c, **kw: contexts.append(c) or "Fine."))
         s.active = True
         await s.answer(1, text, s.generation, s.epochs[1])
         if mode:
@@ -379,7 +379,7 @@ def test_whatever_the_model_writes_he_stops_at_the_limit(monkeypatch, text, draw
         said = []
         monologue = "This goes on and on, as he does. " * 100
         s = make_session(respond=AsyncMock(return_value=monologue),
-                         synthesize=AsyncMock(side_effect=lambda uid, text: said.append(text) or b"a"))
+                         synthesize=AsyncMock(side_effect=lambda uid, text, **kw: said.append(text) or b"a"))
         monkeypatch.setattr(session_module, "random", NS(random=lambda: draw, choice=lambda seq: seq[0]))
         s.active = True
         await s.answer(1, text, s.generation, s.epochs[1])
@@ -412,7 +412,7 @@ def test_incidental_context_does_not_switch_off_the_limit(monkeypatch, text, con
         said = []
         monologue = "This goes on and on, as he does. " * 100
         s = make_session(respond=AsyncMock(return_value=monologue),
-                         synthesize=AsyncMock(side_effect=lambda uid, text: said.append(text) or b"a"))
+                         synthesize=AsyncMock(side_effect=lambda uid, text, **kw: said.append(text) or b"a"))
         monkeypatch.setattr(session_module, "random", NS(random=lambda: 0.9, choice=lambda seq: seq[0]))
         s.active = True
         if kind:   # a feature turn needs the features router's permission
@@ -429,7 +429,7 @@ def test_links_and_markup_never_reach_the_voice():
         said = []
         reply = "**Hmph.** Read https://example.com/lore yourself, <@123>. 😤 *Pathetic.*"
         s = make_session(respond=AsyncMock(return_value=reply),
-                         synthesize=AsyncMock(side_effect=lambda uid, text: said.append(text) or b"a"))
+                         synthesize=AsyncMock(side_effect=lambda uid, text, **kw: said.append(text) or b"a"))
         s.active = True
         await s.answer(1, "what is the lore", s.generation, s.epochs[1])
         spoken = " ".join(said)
@@ -443,7 +443,7 @@ def test_links_and_markup_never_reach_the_voice():
 def test_scripted_lines_are_not_cut():
     async def check():
         said = []
-        s = make_session(synthesize=AsyncMock(side_effect=lambda uid, text: said.append(text) or b"a"))
+        s = make_session(synthesize=AsyncMock(side_effect=lambda uid, text, **kw: said.append(text) or b"a"))
         s.active = True
         line = "Fine. I'll leave you to your charming company. " * 40      # longer than every cap
         assert await s.submit(1, "", reply=line)
@@ -803,12 +803,24 @@ def test_an_unclear_look_it_up_reaches_him_as_a_question_to_ask(runtime, monkeyp
     ("Look up when the bakery bakes and Pearl is at the hospital", "when the bakery bakes"),
     ("Look up when the ferry docks and Pearl's mom is waiting", "when the ferry docks"),
     ("Look up where the parade marches and Pearl is at the hospital", "where the parade marches"),
-    ("Look up when the tulips bloom and Pearl is at the hospital", "when the tulips bloom"),
+    ("Look up when the tulips bloom and Pearl is at the hospital", None),  # round 4: ambiguous -> ask, don't guess
     ("Look up when the shop shuts and Pearl is at the hospital", "when the shop shuts"),
-    ("Look up when the kids and Pearl was at the park", "when the kids"),
+    ("Look up when the kids and Pearl was at the park", None),            # round 4: ambiguous -> ask, don't guess
     ("Look up who Simon and Garfunkel was", "who Simon and Garfunkel was"),
     ("Look up where Lewis and Clark went", "where Lewis and Clark went"),
     ("Look up whether Ben and Jerry's is open", "whether Ben and Jerry's is open"),
+    # ASTRA's round-4 review of 8e03583 (#6 & #7): infinitives after place names cut; capitalized names stay whole;
+    # ambiguous lowercase/unlisted-verb cases ask instead of guessing or truncating.
+    ("Look up where to eat in Kyoto and Pearl is at the hospital", "where to eat in Kyoto"),
+    ("Look up where to buy medicine in Kyoto and Pearl's mom is at the hospital", "where to buy medicine in Kyoto"),
+    ("Look up where to find a pharmacy in Kyoto and Pearl is sick", "where to find a pharmacy in Kyoto"),
+    ("Look up how to reach Kyoto and Pearl is in rehab", "how to reach Kyoto"),
+    ("Look up when Will and Jada met", "when Will and Jada met"),
+    ("Look up when Bonnie and Clyde met", "when Bonnie and Clyde met"),
+    ("Look up when Pride and Prejudice was published", "when Pride and Prejudice was published"),
+    ("Look up how many games the Bulls and Lakers won", "how many games the Bulls and Lakers won"),
+    ("Look up when the warriors and lakers met", None),
+    ("Look up when romeo and juliet was published", None),
 ])
 def test_look_it_up_never_searches_a_remark_about_someone_else(runtime, monkeypatch, message, query):
     _, search = _enriched(runtime, monkeypatch, message, {"length": "long", "transcript": ""})
@@ -816,6 +828,22 @@ def test_look_it_up_never_searches_a_remark_about_someone_else(runtime, monkeypa
         search.assert_not_awaited()
     else:
         search.assert_awaited_once_with(query)
+
+
+@pytest.mark.parametrize("message", [
+    "Look up when the warriors and lakers met",
+    "Look up when the kids and Pearl was at the park",
+    "Look up when the tulips bloom and Pearl is at the hospital",
+    "Look up when romeo and juliet was published",
+])
+def test_ambiguous_and_question_asks_instead_of_searching_or_truncating(runtime, monkeypatch, message):
+    call = {"length": "short", "transcript": ""}
+    req = _request(runtime, message, call)
+    assert not runtime._wants_search(req)
+    assert runtime._search_unclear(req) is True
+    context, search = _enriched(runtime, monkeypatch, message, call)
+    search.assert_not_awaited()
+    assert any("SEARCH_UNCLEAR" in item for item in context.fragments.factual)
 
 
 @pytest.mark.parametrize("message,unclear", [

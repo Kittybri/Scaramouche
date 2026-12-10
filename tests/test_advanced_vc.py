@@ -717,7 +717,7 @@ def test_feature_output_rechecks_consent_after_tts(tmp_path):
         await optin(owner)
         s.feature_router.mock_mode = "MANUAL"
 
-        async def synthesize(uid, text):
+        async def synthesize(uid, text, **kw):
             await owner.store.preference(uid, "mockingbird_enabled", False)
             return b"audio"
 

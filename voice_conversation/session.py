@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import hashlib
 import io
 import os
 import queue
@@ -21,6 +22,10 @@ from .speech import Limits, Segmenter, cap_spoken, is_phantom, speakable, spoken
 
 _INTERRUPT_ACK_TTS_TIMEOUT = 5.0
 _INTERRUPT_ACK_PLAYBACK_TIMEOUT = 8.0
+
+
+def _transcript_digest(text: str) -> str:
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
 
 
 def needs_immediate_voice_help(text: str) -> bool:
@@ -423,7 +428,7 @@ class Session:
         self.stt_failures, self.stt_failing_since = 0, 0.0
         self.leave_requested = False
         self.leave_task = None
-        self.limits, self.segmenter = limits, Segmenter(limits, vad)
+        self.limits, self.segmenter = limits, Segmenter(limits, vad, self._speaker_privacy_state)
         self.participants, self.epochs = set(), Counter()
         self.focus, self.focus_until = initiator, 0.0
         self.mode, self.interrupt_mode = "CONVERSATION", "KEYWORD"
@@ -497,6 +502,20 @@ class Session:
             return self.privacy_epoch(uid)
         return None
 
+    def _speaker_privacy_state(self, uid):
+        privacy = self._privacy()
+        p_epoch = self._privacy_epoch_of(uid)
+        deleting = bool(privacy.deleting(uid)) if privacy is not None else False
+        return p_epoch, deleting
+
+    @staticmethod
+    def _transcript_digest(text: str) -> str:
+        return _transcript_digest(text)
+
+    def _drop_transcript_snapshot(self, digest: str) -> None:
+        if digest:
+            self._transcript_snapshots.pop(digest, None)
+
     def _contributor_snapshot(self, uids):
         return {
             cid: (self.epochs[cid], self._privacy_epoch_of(cid))
@@ -514,7 +533,7 @@ class Session:
             if privacy is not None:
                 if privacy.deleting(cid) or privacy.write_epoch(cid) != p_epoch:
                     return False
-            elif p_epoch is not None and self.privacy_epoch is not None:
+            if p_epoch is not None and self.privacy_epoch is not None:
                 if self.privacy_epoch(cid) != p_epoch:
                     return False
         return True
@@ -717,9 +736,9 @@ class Session:
             self.call_log = deque((line for line in self.call_log if line[1] != uid), maxlen=self.call_log.maxlen)
             self._call_meta.clear()
         self._transcript_snapshots = {
-            key: value
-            for key, value in self._transcript_snapshots.items()
-            if uid not in value[0] and not (value[1] and value[1][0] == uid)
+            key: info
+            for key, info in self._transcript_snapshots.items()
+            if uid not in info["contributors"] and info["answering_uid"] != uid
         }
 
     def queued_from(self, uid):
@@ -739,6 +758,12 @@ class Session:
             self.call_log.popleft()
             if aligned and self._call_meta:
                 self._call_meta.popleft()
+        if self._transcript_snapshots:
+            self._transcript_snapshots = {
+                key: info
+                for key, info in self._transcript_snapshots.items()
+                if now - info["oldest_ts"] <= CALL_WINDOW_S
+            }
 
     def call_transcript_snapshot(self, answering=None):
         """Build the call transcript along with each contributing speaker's session and privacy epochs."""
@@ -755,7 +780,8 @@ class Session:
                     break
         privacy = self._privacy()
         lines, contributors = [], set()
-        for (_, uid, text), meta in zip(entries, metas):
+        oldest_ts = None
+        for (ts, uid, text), meta in zip(entries, metas):
             if uid is None:
                 who = f"{self.name.capitalize()} (you)"
             else:
@@ -772,6 +798,8 @@ class Session:
                     who = (self.name_of(uid) if self.name_of else "") or "Someone"
                 except Exception:
                     who = "Someone"
+            if oldest_ts is None or ts < oldest_ts:
+                oldest_ts = ts
             lines.append(f"{who}: {text}")
         snapshot = self._contributor_snapshot(contributors)
         if not lines:
@@ -780,9 +808,14 @@ class Session:
             "CALL_TRANSCRIPT_BEGIN (said aloud in this voice call, oldest first)\n"
             + "\n".join(lines) + "\nCALL_TRANSCRIPT_END"
         )
-        if len(self._transcript_snapshots) >= 8:
+        digest = _transcript_digest(transcript)
+        if len(self._transcript_snapshots) >= 8 and digest not in self._transcript_snapshots:
             self._transcript_snapshots.pop(next(iter(self._transcript_snapshots)), None)
-        self._transcript_snapshots[transcript] = (snapshot, answering)
+        self._transcript_snapshots[digest] = {
+            "contributors": snapshot,
+            "answering_uid": answering[0] if answering else None,
+            "oldest_ts": time.monotonic() if oldest_ts is None else oldest_ts,
+        }
         return transcript, snapshot
 
     def call_transcript(self, answering=None):
@@ -878,7 +911,12 @@ class Session:
                 return
             try:
                 audio = await asyncio.wait_for(
-                    self.provider("tts", lambda: self.synthesize(self.initiator, line)), 20
+                    self.provider(
+                        "tts",
+                        lambda: self.synthesize(self.initiator, line, still=lambda: self.active),
+                        lambda: self.active,
+                    ),
+                    20,
                 )
             except asyncio.CancelledError:
                 raise
@@ -900,8 +938,10 @@ class Session:
             return
         utterance.epoch = self.epochs[uid]
         privacy = self._privacy()
-        utterance.privacy_epoch = self._privacy_epoch_of(uid)
-        utterance.during_deletion = bool(privacy.deleting(uid)) if privacy is not None else False
+        if utterance.privacy_epoch is None:
+            utterance.privacy_epoch = self._privacy_epoch_of(uid)
+        if privacy is not None and privacy.deleting(uid):
+            utterance.during_deletion = True
         self.metrics["vad_segments"] += 1
         self.metrics["utterance_ms"] = round(len(utterance.pcm) / 32)
         if self.jobs.full():
@@ -940,8 +980,19 @@ class Session:
                         break
                     if uid not in self.participants or time.monotonic() - stamp > 1:
                         continue
+                    p_epoch, deleting = self._speaker_privacy_state(uid)
                     utterance, sustained = self.segmenter.feed(uid, pcm, stamp)
                     segment = self.segmenter.users.get(uid)
+                    if segment is not None:
+                        if getattr(segment, "privacy_epoch", None) is None:
+                            segment.privacy_epoch = p_epoch
+                        if deleting:
+                            segment.during_deletion = True
+                    if utterance is not None:
+                        if utterance.privacy_epoch is None:
+                            utterance.privacy_epoch = p_epoch
+                        if deleting:
+                            utterance.during_deletion = True
                     if sustained >= self.limits.start_ms:
                         if not self.response_task or self.response_task.done():
                             self.state = State.USER_SPEAKING
@@ -1399,16 +1450,17 @@ class Session:
 
     async def _speak_interruption_acknowledgement(self, uid, generation, epoch, start, line, privacy=None):
         """Play the brief reaction while the full answer is being generated."""
-        if not self.current(generation, uid, epoch, privacy):
+        ack_live = lambda: self.current(generation, uid, epoch, privacy)
+        if not ack_live():
             return False
         self.state = State.SYNTHESIZING
         audio = self.reaction_audio.get(line) or await asyncio.wait_for(
             self.provider(
-                "tts", lambda: self.synthesize(uid, line), lambda: self.current(generation, uid, epoch, privacy)
+                "tts", lambda: self.synthesize(uid, line, still=ack_live), ack_live
             ),
             _INTERRUPT_ACK_TTS_TIMEOUT,
         )
-        if not self.current(generation, uid, epoch, privacy):
+        if not ack_live():
             return False
         if not audio:
             raise RuntimeError("tts_unavailable")
@@ -1422,7 +1474,7 @@ class Session:
             )
         finally:
             self._acknowledgement_playing = False
-        if not delivered or not self.current(generation, uid, epoch, privacy):
+        if not delivered or not ack_live():
             self.decision("playback_not_delivered", uid)
             return False
         self.completed += 1
@@ -1434,8 +1486,9 @@ class Session:
         self.remember_said(re.sub(r"\W+", " ", line.lower()).strip(), began, self.spoke_until)
         self.note_line(None, line)
         self.keep_attention(uid)
-        await self.remember(uid, line, privacy_epoch=privacy)
-        ack_live = lambda: self.current(generation, uid, epoch, privacy)
+        await self.remember(uid, line, privacy_epoch=privacy, still=ack_live)
+        if not ack_live():
+            return False
         await self.feature_event(
             "bot_spoken", uid, line, {"duo": False}, privacy_epoch=privacy, still=ack_live,
         )
@@ -1463,8 +1516,19 @@ class Session:
         if privacy is None and self.privacy_epoch:
             privacy = self.privacy_epoch(uid)
 
-        def live():
+        def requester_live():
             return self.current(generation, uid, epoch, privacy)
+
+        def speaker_live():
+            if not (self.active and uid in self.participants and epoch == self.epochs[uid]):
+                return False
+            if privacy is not None:
+                coord = self._privacy()
+                if coord is not None and (coord.deleting(uid) or coord.write_epoch(uid) != privacy):
+                    return False
+                if self.privacy_epoch is not None and self.privacy_epoch(uid) != privacy:
+                    return False
+            return True
 
         self.completed, self.total = 0, 0
         # An ordinary generated reply gets the mood/story length and the spoken cap, also when it carries incidental
@@ -1525,17 +1589,36 @@ class Session:
         def build_context(transcript_text):
             return prefix + (("\n" + transcript_text + "\n") if transcript_text else "") + suffix
 
-        transcript, contributors = self.call_transcript_snapshot(answering=(uid, text))
+        transcript_digests = set()
+        if reply_override is None and audio_override is None:
+            transcript, contributors = self.call_transcript_snapshot(answering=(uid, text))
+            if transcript:
+                transcript_digests.add(_transcript_digest(transcript))
+        else:
+            transcript, contributors = "", {}
+        used_contributors = dict(contributors)
         context = build_context(transcript)
 
+        def record_contributors(fresh):
+            nonlocal used_contributors
+            used_contributors = dict(fresh)
+
+        def answer_live():
+            return requester_live() and self._contributors_current(used_contributors)
+
         async def call_respond():
-            nonlocal transcript, contributors, context
-            if not live():
+            nonlocal transcript, contributors, used_contributors, context
+            if not requester_live():
                 return None
-            if not self._contributors_current(contributors):
+            if not self._contributors_current(used_contributors):
                 transcript, contributors = self.call_transcript_snapshot(answering=(uid, text))
+                used_contributors = dict(contributors)
+                if transcript:
+                    transcript_digests.add(_transcript_digest(transcript))
                 context = build_context(transcript)
-            return await self.respond(uid, text, context)
+            return await self.respond(
+                uid, text, context, still=speaker_live, on_contributors=record_contributors,
+            )
 
         reply_task = upcoming = None
         try:
@@ -1544,11 +1627,11 @@ class Session:
                 or not await self.feature_router.permit(uid, feature_kind)
             ):
                 return
-            if not live():
+            if not requester_live():
                 self.metrics["dropped_stale_jobs"] += 1
                 return
             if audio_override is not None:
-                if live():
+                if requester_live():
                     self.state = State.BOT_SPEAKING
                     await asyncio.wait_for(self.playback.play(audio_override), 2.5)
                 return
@@ -1557,7 +1640,7 @@ class Session:
             if acknowledge:
                 line = random.choice(_INTERRUPTION_LINES)
                 reply_task = asyncio.create_task(
-                    self.provider("llm", call_respond, live)
+                    self.provider("llm", call_respond, requester_live)
                 )
                 self.metrics["interrupt_ack_attempted"] += 1
                 try:
@@ -1585,12 +1668,12 @@ class Session:
                 reply = (
                     reply_override
                     if reply_override is not None
-                    else await self.provider("llm", call_respond, live)
+                    else await self.provider("llm", call_respond, requester_live)
                 )
             self.metrics["response_latency_ms"] = round(
                 (time.monotonic() - tick) * 1000
             )
-            if not live():
+            if not answer_live():
                 self.metrics["dropped_stale_jobs"] += 1
                 return
             spoken = speakable(_MEMORY_LABEL.sub("", reply or ""))
@@ -1603,27 +1686,31 @@ class Session:
 
             def voice(part):
                 return asyncio.ensure_future(
-                    self.provider("tts", lambda: self.synthesize(uid, part), live)
+                    self.provider(
+                        "tts",
+                        lambda: self.synthesize(uid, part, still=answer_live),
+                        answer_live,
+                    )
                 )
 
             # Each piece used to be sent for synthesis only after the one before had finished playing, so he
             # went quiet between pieces. The next piece is now made while the current one plays.
             for index, part in enumerate(pieces):
-                if not live():
+                if not answer_live():
                     return
                 self.state = State.SYNTHESIZING
                 tick = time.monotonic()
                 audio, upcoming = await (upcoming or voice(part)), None
                 # how long he waited, silent, for this piece
                 self.metrics["tts_latency_ms"] = round((time.monotonic() - tick) * 1000)
-                if not live():
+                if not answer_live():
                     self.metrics["dropped_stale_jobs"] += 1
                     return
                 if feature_kind and not await self.feature_router.permit(
                     uid, feature_kind
                 ):
                     return
-                if not live():
+                if not answer_live():
                     self.metrics["dropped_stale_jobs"] += 1
                     return
                 if not audio:
@@ -1672,7 +1759,7 @@ class Session:
                         self.said_at[said] = (began, stopped)
                 audio = None
                 self.spoke_until = time.monotonic()
-                if not delivered or not live():
+                if not delivered or not answer_live():
                     self.decision("playback_not_delivered", uid)
                     return
                 self.completed += 1
@@ -1680,14 +1767,16 @@ class Session:
                 self.keep_attention(uid)
                 self.decision("playback_completed", uid)
                 self.metrics["spoken_chunks"] += 1
-                await self.remember(uid, part, privacy_epoch=privacy)
+                await self.remember(uid, part, privacy_epoch=privacy, still=answer_live)
+                if not answer_live():
+                    return
                 await self.feature_event(
                     "bot_spoken",
                     uid,
                     part,
                     {"duo": feature_context.startswith("STRUCTURED VOICE DUO:")},
                     privacy_epoch=privacy,
-                    still=live,
+                    still=answer_live,
                 )
         except asyncio.CancelledError:
             raise
@@ -1697,6 +1786,8 @@ class Session:
                     await self.playback.stop()
             await self.failure("response_or_playback_unavailable")
         finally:
+            for digest in transcript_digests:
+                self._drop_transcript_snapshot(digest)
             if reply_task is not None:
                 if not reply_task.done():
                     reply_task.cancel()

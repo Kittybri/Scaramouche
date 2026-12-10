@@ -2068,12 +2068,13 @@ _QUESTION_OPENER = re.compile(
     r"^(?:when|where|who|what|which|why|whether|if|how(?:\s+(?:many|much|long|often|far|old|big|tall|fast))?)\b(?!'s\b)",
     re.I,
 )
-_AUX_VERB = re.compile(
-    r"\b(?:is|are|am|was|were|be|been|being|do|does|did|have|has|had|will|would|can|could|shall|should|may|might|must"
-    r"|isn't|aren't|wasn't|weren't|don't|doesn't|didn't|haven't|hasn't|hadn't|won't|wouldn't|can't|couldn't|shouldn't|mustn't)\b"
-    r"|'(?:re|ve|ll|d|m)\b",
-    re.I,
+_LOWER_AUX_VERB = re.compile(
+    r"^(?:is|are|am|was|were|be|been|being|do|does|did|have|has|had|will|would|can|could|shall|should|may|might|must"
+    r"|isn't|aren't|wasn't|weren't|don't|doesn't|didn't|haven't|hasn't|hadn't|won't|wouldn't|can't|couldn't|shouldn't|mustn't)$"
 )
+_LOWER_CONTRACTION_AUX = re.compile(r"'(?:re|ve|ll|d|m)\b")
+_INFINITIVE_TO = re.compile(r"\bto\s+[a-z][a-z'-]*\b")
+_ANY_TO_WORD = re.compile(r"\bto\s+[A-Za-z][A-Za-z'-]*\b")
 _CLAUSE_VERB = re.compile(
     r"(?:open|opens|opened|close|closes|closed|reopen|reopens|reopened|start|starts|started|begin|begins|began"
     r"|end|ends|ended|finish|finishes|finished|run|runs|ran|play|plays|played|happen|happens|happened"
@@ -2095,12 +2096,14 @@ _CLAUSE_VERB = re.compile(
     r"|try|tries|tried|use|uses|used|seem|seems|seemed|become|becomes|became|look|looks|looked|appear|appears|appeared"
     r"|exist|exists|existed|belong|belongs|belonged|contain|contains|contained|include|includes|included"
     r"|mean|means|meant|weigh|weighs|weighed|measure|measures|measured|reach|reaches|reached|pass|passes|passed"
-    r"|enter|enters|entered|exit|exits|exited|return|returns|returned|wait|waits|waited|sit|sits|sat|stand|stands|stood)",
-    re.I,
+    r"|enter|enters|entered|exit|exits|exited|return|returns|returned|wait|waits|waited|sit|sits|sat|stand|stands|stood)"
 )
-_QUESTION_DETERMINERS = frozenset({
+_SUBJECT_DETERMINERS = frozenset({
     "the", "a", "an", "this", "that", "these", "those", "my", "your", "his", "her", "its", "our", "their",
-    "many", "much", "some", "any", "every", "each", "no", "of", "in", "on", "at", "for", "to", "with", "from",
+})
+_QUANTIFIER_OR_DETERMINER = _SUBJECT_DETERMINERS | frozenset({
+    "many", "much", "some", "any", "every", "each", "no", "all", "both", "several", "few", "most", "more",
+    "other", "another",
 })
 # Calling a search off: "Actually, don't search.", "Never mind", "No, don't.", "Forget it", "Scratch that"; not ruling
 # something out ("Don't search my address") or "never mind the rain"
@@ -2164,36 +2167,75 @@ _QUERY_END = re.compile(
 )
 
 
-def _unfinished_question_subject(before: str) -> bool:
-    """True when ``before`` opens a question and ends on a capitalized subject name with no verb yet,
-    so an unpunctuated ``and`` joins two subjects rather than starting a trailing remark."""
+def _classify_and_question(before: str) -> str:
+    """Three-outcome decision for an unpunctuated ``and`` before a singular statement when ``before`` opens a
+    question: ``"keep"`` for joined capitalized names before the verb, ``"cut"`` for a complete clause with a
+    lowercase verb or ``to <word>`` infinitive, or ``"ask"`` when ambiguous so nothing is searched or truncated."""
     chunk = before.strip(" ,")
     opener = _QUESTION_OPENER.match(chunk)
     if not opener:
-        return False
+        return "cut"
     tail = chunk[opener.end():].strip()
-    if not tail or _AUX_VERB.search(tail):
-        return False
+    if not tail:
+        return "ask"
     words = re.findall(r"[A-Za-z][A-Za-z'-]*", tail)
-    if not words or not words[-1][0].isupper():
-        return False
-    prev = opener.group(0).split()[-1].lower()
-    for raw in words:
-        low = raw.lower()
-        if prev not in _QUESTION_DETERMINERS and raw.islower():
-            if _CLAUSE_VERB.fullmatch(low):
-                return False
-            if len(low) >= 4 and (low.endswith("ed") or low.endswith("s")):
-                return False
-        prev = low
-    return True
+    if not words:
+        return "ask"
+    opener_words = opener.group(0).lower().split()
+
+    # Complete clause -> cut: lowercase auxiliary/contraction, "to <word>" infinitive, lowercase list verb,
+    # or lowercase 4+-letter word ending in -s/-es/-ed not directly after a determiner or quantifier.
+    has_verb = bool(_INFINITIVE_TO.search(tail) or _LOWER_CONTRACTION_AUX.search(tail))
+    if not has_verb:
+        prev = opener_words[-1]
+        for raw in words:
+            if raw.islower():
+                if _LOWER_AUX_VERB.fullmatch(raw):
+                    has_verb = True
+                    break
+                if prev not in _QUANTIFIER_OR_DETERMINER:
+                    if _CLAUSE_VERB.fullmatch(raw):
+                        has_verb = True
+                        break
+                    if len(raw) >= 4 and (raw.endswith("ed") or raw.endswith("s")):
+                        has_verb = True
+                        break
+            prev = raw.lower()
+    if has_verb:
+        return "cut"
+
+    # Joined names -> keep whole: after an optional "many/much <noun>" for "how many/how much", P consists
+    # only of determiners and capitalized words (at least one capitalized word) and has no "to <word>".
+    subject_words = words
+    if (
+        len(opener_words) >= 2
+        and opener_words[0] == "how"
+        and opener_words[1] in {"many", "much"}
+        and len(words) >= 2
+        and words[0].islower()
+        and words[0] not in _SUBJECT_DETERMINERS
+        and words[0] != "to"
+    ):
+        subject_words = words[1:]
+    if (
+        not _ANY_TO_WORD.search(tail)
+        and any(w[0].isupper() for w in subject_words)
+        and all(w[0].isupper() or w in _SUBJECT_DETERMINERS for w in subject_words)
+    ):
+        return "keep"
+
+    return "ask"
 
 
 def _query_part(text: str) -> str:
     """Only what they ask about: not what they rule out, their reasons or their own remarks after it, nor his name."""
     for match in _QUERY_STOP.finditer(text):
-        if match.group("and_stmt") and _unfinished_question_subject(text[:match.start()]):
-            continue
+        if match.group("and_stmt"):
+            decision = _classify_and_question(text[:match.start()])
+            if decision == "keep":
+                continue
+            if decision == "ask":
+                return ""
         text = text[:match.start()]
         break
     return _QUERY_END.sub("", text.strip(" ,"))
@@ -2239,11 +2281,15 @@ def _voice_search_request(text: str) -> tuple[bool, str]:
             match = _VOICE_SEARCH_FOR.match(clause)
             if match:
                 requests.add(index)
-                query = _query_part(match.group("query"))
-                if query.lower() not in {"it", "this", "that", "them", ""}:
-                    return True, query
-                refer_back, first_request = True, index if first_request is None else first_request
-                break
+                raw_query = match.group("query").strip(" ,")
+                if raw_query.lower() in {"it", "this", "that", "them"}:
+                    refer_back, first_request = True, index if first_request is None else first_request
+                    break
+                query = _query_part(raw_query)
+                if query.lower() in {"it", "this", "that", "them"}:
+                    refer_back, first_request = True, index if first_request is None else first_request
+                    break
+                return True, query
             if _VOICE_LOOK_IT_UP.match(clause):
                 requests.add(index)
                 if first_request is None:
@@ -2391,6 +2437,8 @@ async def _generate_character_reply(context):
         except (asyncio.CancelledError, ReplyWithdrawn):
             raise
         except Exception as exc:
+            if not _still_theirs(context.request) or (guard is not None and not contributors_ok()):
+                raise ReplyWithdrawn()
             if not _configured_provider_error(exc):
                 raise
             environment_monitor.record_provider_failure()
@@ -2399,6 +2447,8 @@ async def _generate_character_reply(context):
                 fallback_reply(BOT_NAME, context.recent_replies), context,
                 search_active, context.search_sources, attempts, True,
             )
+        if not _still_theirs(context.request) or (guard is not None and not contributors_ok()):
+            raise ReplyWithdrawn()
         environment_monitor.record_provider_success()
         reply = response.choices[0].message.content.strip() if response.choices else ""
         reply = diversify_reply(
@@ -2449,6 +2499,9 @@ async def _generate_character_reply(context):
         )
     if context.search_sources:
         reply = f"{reply}\n\n{context.search_sources}"
+    guard = getattr(context.request, "transcript_guard", None)
+    if not _still_theirs(context.request) or (guard is not None and not guard[0]()):
+        raise ReplyWithdrawn()
     return GeneratedResponse(
         reply, context, search_active, context.search_sources,
         attempts, fallback_used,
@@ -2588,7 +2641,8 @@ async def _finalize_character_reply(generated, refreshed_user):
     reply = diversify_reply(
         BOT_NAME, strip_narration(generated.text), context.recent_replies,
     )
-    if _still_theirs(context.request):
+    guard = getattr(context.request, "transcript_guard", None)
+    if _still_theirs(context.request) and (guard is None or guard[0]()):
         reply = await _apply_phrase_policy(
             reply, context.recent_replies, user_id=context.request.user_id,
             mood=(refreshed_user or context.user).get("mood", 0),
@@ -2605,7 +2659,7 @@ async def get_response(user_id, channel_id, user_message, user, display_name,
                        is_owner=False, channel_obj=None, is_dm=False,
                        prior_last_active: float | None = None, defer_delivery=False,
                        interaction=None, voice_call=None, privacy_epoch=None,
-                       transcript_guard=None):
+                       transcript_guard=None, still=None):
     """Coordinate typed context, generation, learning, and final shaping."""
     # Taken before the reply is generated: if their data is deleted meanwhile (a voice reply keeps generating
     # after the call cancels it), nothing this reply would save is written back afterwards.
@@ -2617,26 +2671,32 @@ async def get_response(user_id, channel_id, user_message, user, display_name,
             privacy_epoch = getattr(current_interaction, "privacy_epoch", None)
     if privacy_epoch is None:
         privacy_epoch = PRIVACY_DELETION.write_epoch(user_id)
-    still = _still_for_interaction(user_id, epoch=privacy_epoch)
+    privacy_still = _still_for_interaction(user_id, epoch=privacy_epoch)
+    if still is not None and privacy_still is not None:
+        effective_still = lambda _a=privacy_still, _b=still: bool(_a()) and bool(_b())
+    else:
+        effective_still = still if still is not None else privacy_still
     request = ResponseRequest(
         user_id, channel_id, user_message, display_name, author_mention,
         use_search, extra_context, is_owner, channel_obj, is_dm,
         prior_last_active, voice_call=voice_call,
-        privacy_current=still,
+        privacy_current=effective_still,
         transcript_guard=transcript_guard,
     )
     interaction = interaction or current_or_classify(
         user_message, user, user_id=user_id, channel_id=channel_id, is_dm=is_dm,
     )
     context = None
+    withdrawn = False
     try:
-        if still is not None and not still():
+        if effective_still is not None and not effective_still():
             raise ReplyWithdrawn()
         context = await _load_response_context(request, user, interaction)
         generated = await _generate_character_reply(context)
     except asyncio.CancelledError:
         raise
     except ReplyWithdrawn:
+        withdrawn = True
         logger.info("reply withdrawn before provider call: their data was deleted", extra={
             "user_id": user_id, "subsystem": "privacy",
         })
@@ -2660,7 +2720,11 @@ async def get_response(user_id, channel_id, user_message, user, display_name,
 
     refreshed_user = context.user
     async with PRIVACY_DELETION.writes(user_id, privacy_epoch) as may_write:
-        if not may_write:
+        if (
+            not may_write
+            or withdrawn
+            or (effective_still is not None and not effective_still())
+        ):
             logger.info("reply memory withheld: their data was deleted while it was generated", extra={
                 "user_id": user_id, "subsystem": "privacy",
             })
@@ -2674,14 +2738,15 @@ async def get_response(user_id, channel_id, user_message, user, display_name,
             except Exception as exc:
                 _response_error("interaction_learning", exc, request)
 
-            try:
-                refreshed_user = await _claim_response_progression(context)
-            except asyncio.CancelledError:
-                raise
-            except (sqlite3.OperationalError, sqlite3.IntegrityError) as exc:
-                _response_error("progression", exc, request, subsystem="persistence")
-            except Exception as exc:
-                _response_error("progression", exc, request)
+            if effective_still is None or effective_still():
+                try:
+                    refreshed_user = await _claim_response_progression(context)
+                except asyncio.CancelledError:
+                    raise
+                except (sqlite3.OperationalError, sqlite3.IntegrityError) as exc:
+                    _response_error("progression", exc, request, subsystem="persistence")
+                except Exception as exc:
+                    _response_error("progression", exc, request)
 
     try:
         reply = await _finalize_character_reply(generated, refreshed_user)
@@ -2692,7 +2757,7 @@ async def get_response(user_id, channel_id, user_message, user, display_name,
         reply = fallback_reply(BOT_NAME, context.recent_replies)
     if not defer_delivery:
         async with PRIVACY_DELETION.writes(user_id, privacy_epoch) as may_write:
-            if may_write:
+            if may_write and not withdrawn and (effective_still is None or effective_still()):
                 await _record_generated_reply_state(user_id, reply, channel_id=channel_id)
     return reply
 
@@ -4975,7 +5040,14 @@ async def _handle_tedtalk_followup(message, interaction, prepared):
     if not material_question:
         return False
 
+    epoch = getattr(interaction, "privacy_epoch", None)
+    still = _still_for_interaction(prepared.user_id, interaction)
+    if still is not None and not still():
+        return False
+
     def _answer_followup():
+        if still is not None and not still():
+            raise ReplyWithdrawn()
         response = ai.call_with_retry(
             model=GROQ_MODEL, max_completion_tokens=600,
             messages=[
@@ -4988,6 +5060,7 @@ async def _handle_tedtalk_followup(message, interaction, prepared):
                     "but actually helpful."
                 )},
             ],
+            **({"still": still} if still is not None else {}),
         )
         return strip_narration(
             response.choices[0].message.content.strip() if response.choices else ""
@@ -4998,11 +5071,17 @@ async def _handle_tedtalk_followup(message, interaction, prepared):
             answer = await asyncio.get_running_loop().run_in_executor(None, _answer_followup)
     except asyncio.CancelledError:
         raise
+    except ReplyWithdrawn:
+        return True
     except Exception as exc:
         _pipeline_error("tedtalk_generation", exc, message, interaction, subsystem="provider")
         return False
+    if still is not None and not still():
+        return True
     if not answer or not interaction.consume("tedtalk_followup"):
         return bool(answer)
+    if still is not None and not still():
+        return True
     try:
         await message.reply(answer)
     except asyncio.CancelledError:
@@ -5011,8 +5090,10 @@ async def _handle_tedtalk_followup(message, interaction, prepared):
         _pipeline_error("tedtalk_delivery", exc, message, interaction, subsystem="delivery")
         return True
     try:
-        await mem.add_message(prepared.user_id, prepared.channel_id, "user", prepared.content)
-        await mem.add_message(prepared.user_id, prepared.channel_id, "assistant", answer)
+        async with PRIVACY_DELETION.writes(prepared.user_id, epoch) as may_write:
+            if may_write and (still is None or still()):
+                await mem.add_message(prepared.user_id, prepared.channel_id, "user", prepared.content)
+                await mem.add_message(prepared.user_id, prepared.channel_id, "assistant", answer)
     except asyncio.CancelledError:
         raise
     except (sqlite3.OperationalError, sqlite3.IntegrityError) as exc:
@@ -5335,10 +5416,11 @@ async def _deliver_normal_reply(message, interaction, prepared, reply):
                     message, interaction, prepared, f"[voice message] {reply}",
                 )
                 await _record_delivered_reply(prepared.user_id, reply, getattr(interaction, "privacy_epoch", None))
-                await _run_home_roommate_side_effect(
-                    message, interaction, user_id=prepared.user_id,
-                    user=prepared.user, is_dm=prepared.is_dm, reply=reply,
-                )
+                if still is None or still():
+                    await _run_home_roommate_side_effect(
+                        message, interaction, user_id=prepared.user_id,
+                        user=prepared.user, is_dm=prepared.is_dm, reply=reply,
+                    )
                 await maybe_react(
                     message, prepared.romance, interaction,
                     **({"still": still} if still is not None else {}),
@@ -5397,11 +5479,13 @@ async def _deliver_normal_reply(message, interaction, prepared, reply):
             break
     await _record_assistant_delivery(message, interaction, prepared, reply)
     await _record_delivered_reply(prepared.user_id, reply, getattr(interaction, "privacy_epoch", None))
-    await _run_home_roommate_side_effect(
-        message, interaction, user_id=prepared.user_id,
-        user=prepared.user, is_dm=prepared.is_dm, reply=reply,
-    )
-    await troll.after_reply(message, sent_message)
+    if still is None or still():
+        await _run_home_roommate_side_effect(
+            message, interaction, user_id=prepared.user_id,
+            user=prepared.user, is_dm=prepared.is_dm, reply=reply,
+        )
+    if still is None or still():
+        await troll.after_reply(message, sent_message)
     await maybe_react(
         message, prepared.romance, interaction,
         **({"still": still} if still is not None else {}),
@@ -5452,6 +5536,20 @@ async def _on_message_routed(message, interaction):
     await _deliver_normal_reply(message, interaction, prepared, reply)
 
 
+async def _duo_session_still_live(session: dict) -> bool:
+    current = await mem.get_duo_session(session["channel_id"])
+    if not current:
+        return False
+    return (
+        current.get("mode") == session.get("mode")
+        and int(current.get("initiator_user_id") or 0) == int(session.get("initiator_user_id") or 0)
+        and current.get("topic") == session.get("topic")
+        and current.get("awaiting_bot") == session.get("awaiting_bot")
+        and int(current.get("autoplay_remaining") or 0) > 0
+        and current.get("updated_ts") == session.get("updated_ts")
+    )
+
+
 async def _duo_autoplay_loop():
     await bot.wait_until_ready()
     await asyncio.sleep(20)
@@ -5465,6 +5563,13 @@ async def _duo_autoplay_loop():
             logger.warning("duo session query failed", extra={"error_category": type(exc).__name__})
             await asyncio.sleep(8)
             continue
+        initiator_epochs = {
+            int(item.get("initiator_user_id") or 0): PRIVACY_DELETION.write_epoch(
+                int(item.get("initiator_user_id") or 0)
+            )
+            for item in sessions
+            if isinstance(item, dict) and int(item.get("initiator_user_id") or 0)
+        }
         for session in sessions:
             try:
                 if session.get("mode", "").startswith(("vc:", "server:")):
@@ -5475,6 +5580,20 @@ async def _duo_autoplay_loop():
                 target_message = None
                 interview_mode = session.get("mode") in {"interview", "welcome_interview"}
                 participant_id = int(session.get("initiator_user_id") or 0)
+                initiator_epoch = (
+                    initiator_epochs.get(participant_id, PRIVACY_DELETION.write_epoch(participant_id))
+                    if participant_id
+                    else None
+                )
+                initiator_still = (
+                    _still_for_interaction(participant_id, epoch=initiator_epoch)
+                    if participant_id
+                    else (lambda: True)
+                )
+                if not initiator_still():
+                    continue
+                if participant_id and (await PRIVACY_DELETION.is_pending(participant_id) or not initiator_still()):
+                    continue
                 async for candidate in channel.history(limit=8):
                     if candidate.author.bot:
                         continue
@@ -5485,16 +5604,40 @@ async def _duo_autoplay_loop():
                 if not target_message:
                     continue
                 target_uid = target_message.author.id
-                epoch = PRIVACY_DELETION.write_epoch(target_uid)
-                still = _still_for_interaction(target_uid, epoch=epoch)
-                if not still() or await PRIVACY_DELETION.is_pending(target_uid) or not still():
+                target_epoch = (
+                    initiator_epoch
+                    if participant_id and target_uid == participant_id
+                    else PRIVACY_DELETION.write_epoch(target_uid)
+                )
+                target_still = _still_for_interaction(target_uid, epoch=target_epoch)
+                both_still = lambda _i=initiator_still, _t=target_still: bool(_i()) and bool(_t())
+                if not both_still():
                     continue
-                async with PRIVACY_DELETION.writes(target_uid, epoch) as admitted:
-                    if not admitted or not still():
+                if (
+                    await PRIVACY_DELETION.is_pending(target_uid)
+                    or (participant_id and participant_id != target_uid and await PRIVACY_DELETION.is_pending(participant_id))
+                    or not both_still()
+                ):
+                    continue
+                if not await _duo_session_still_live(session) or not both_still():
+                    continue
+                async with contextlib.AsyncExitStack() as stack:
+                    admitted = await stack.enter_async_context(PRIVACY_DELETION.writes(target_uid, target_epoch))
+                    if not admitted or not both_still():
+                        continue
+                    if participant_id and participant_id != target_uid:
+                        init_admitted = await stack.enter_async_context(
+                            PRIVACY_DELETION.writes(participant_id, initiator_epoch)
+                        )
+                        if not init_admitted or not both_still():
+                            continue
+                    if not await _duo_session_still_live(session) or not both_still():
                         continue
                     await mem.upsert_user(target_uid, target_message.author.name, target_message.author.display_name)
+                    if not both_still():
+                        continue
                     user = await mem.get_user(target_uid)
-                    if not still():
+                    if not both_still() or not await _duo_session_still_live(session) or not both_still():
                         continue
                     autoplay_prompt = _duo_autoplay_prompt(session)
                     if interview_mode:
@@ -5509,16 +5652,22 @@ async def _duo_autoplay_loop():
                         extra_context="DUO_AUTOPLAY: the other bot already spoke. Follow up naturally, keep it brief, and do not re-explain their point.",
                         channel_obj=channel,
                         is_dm=not bool(getattr(channel, "guild", None)),
-                        privacy_epoch=epoch,
+                        privacy_epoch=target_epoch,
+                        still=both_still,
                     )
-                    if not still():
+                    if not both_still() or not await _duo_session_still_live(session) or not both_still():
                         continue
                     await channel.send(reply)
-                    if still():
-                        await mem.add_message(target_uid, channel.id, "assistant", reply)
-                        if session.get("awaiting_bot") == BOT_NAME and session.get("autoplay_remaining", 0) <= 1 and session.get("mode") in {"trial", "mission", "interrogate", "truthdare", "compare"}:
-                            await mem.resolve_duo_story(channel.id, session.get("mode", ""), reply[:180])
-                        await mem.bump_duo_session(channel.id, BOT_NAME, partner_bot=PARTNER_NAME)
+                    if not both_still() or not await _duo_session_still_live(session) or not both_still():
+                        continue
+                    await mem.add_message(target_uid, channel.id, "assistant", reply)
+                    if session.get("awaiting_bot") == BOT_NAME and session.get("autoplay_remaining", 0) <= 1 and session.get("mode") in {"trial", "mission", "interrogate", "truthdare", "compare"}:
+                        if not both_still() or not await _duo_session_still_live(session) or not both_still():
+                            continue
+                        await mem.resolve_duo_story(channel.id, session.get("mode", ""), reply[:180])
+                    if not both_still() or not await _duo_session_still_live(session) or not both_still():
+                        continue
+                    await mem.bump_duo_session(channel.id, BOT_NAME, partner_bot=PARTNER_NAME)
             except asyncio.CancelledError:
                 raise
             except (discord.Forbidden, discord.NotFound) as exc:

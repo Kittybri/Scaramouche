@@ -65,7 +65,7 @@ def test_the_next_piece_is_made_while_this_one_plays():
     async def check():
         events = []
 
-        async def synthesize(uid, text):
+        async def synthesize(uid, text, **kw):
             events.append(("made", text))
             await asyncio.sleep(0.15)
             return text.encode()
@@ -96,7 +96,7 @@ def test_a_reply_cut_short_drops_the_piece_being_made():
     async def check():
         made, played = [], []
 
-        async def synthesize(uid, text):
+        async def synthesize(uid, text, **kw):
             made.append(text)
             await asyncio.sleep(0.1)
             return b"x"
@@ -128,7 +128,7 @@ def _react(s):
 def test_reactions_are_made_ahead_and_played_at_once(monkeypatch):
     async def check():
         monkeypatch.setattr(session_module, "_REACTION_WARMUP_S", 0)
-        synthesize = AsyncMock(side_effect=lambda uid, text: b"made:" + text.encode())
+        synthesize = AsyncMock(side_effect=lambda uid, text, **kw: b"made:" + text.encode())
         s = make_session(synthesize=synthesize)
         s.active, s.state = True, State.LISTENING
         await asyncio.wait_for(s.prepare_reactions(), 2)
@@ -333,7 +333,7 @@ def test_the_odds_of_a_short_reply_follow_his_mood():
 def _contexts(monkeypatch, mood, draws, **answer_kwargs):
     contexts = []
 
-    async def respond(uid, text, context):
+    async def respond(uid, text, context, **kw):
         contexts.append(context)
         return "Fine."
 
@@ -376,7 +376,7 @@ def test_an_unknown_mood_counts_as_neutral(monkeypatch):
 def test_without_a_mood_source_replies_keep_the_old_free_length():
     async def check():
         contexts = []
-        s = make_session(respond=AsyncMock(side_effect=lambda uid, text, context: contexts.append(context) or "Ok."))
+        s = make_session(respond=AsyncMock(side_effect=lambda uid, text, context, **kw: contexts.append(context) or "Ok."))
         s.active = True
         await s.answer(1, "hello", s.generation, s.epochs[1])
         return contexts

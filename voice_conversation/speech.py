@@ -98,17 +98,20 @@ class Segment:
     recent: deque = field(default_factory=lambda: deque(maxlen=45))  # speech flags of the last end_ms
     dense: deque = field(default_factory=lambda: deque(maxlen=20))   # the last 400 ms
     dense_best: int = 0                                              # most speech frames in any 400 ms so far
+    privacy_epoch: int | None = None
+    during_deletion: bool = False
 
 
 class Segmenter:
     """Accept exactly 20ms/48k/stereo PCM; retain at most one bounded segment/user."""
 
-    def __init__(self, limits=Limits(), vad=None):
+    def __init__(self, limits=Limits(), vad=None, privacy_state=None):
         if vad is None:
             import webrtcvad
 
             vad = webrtcvad.Vad(2)
         self.vad, self.limits, self.users = vad, limits, {}
+        self.privacy_state = privacy_state
         self.metrics = Counter()
 
     def feed(self, uid, pcm, now=None):
@@ -124,6 +127,16 @@ class Segmenter:
             if not speech or len(self.users) >= self.limits.participants:
                 return None, 0
             s = self.users[uid] = Segment(start=now, recent=deque(maxlen=max(1, self.limits.end_ms // 20)))
+            if self.privacy_state is not None:
+                p_epoch, deleting = self.privacy_state(uid)
+                s.privacy_epoch = p_epoch
+                s.during_deletion = bool(deleting)
+        elif self.privacy_state is not None:
+            p_epoch, deleting = self.privacy_state(uid)
+            if s.privacy_epoch is None:
+                s.privacy_epoch = p_epoch
+            if deleting:
+                s.during_deletion = True
         s.last = now
         s.pcm.extend(mono)
         s.recent.append(speech)
@@ -168,7 +181,15 @@ class Segmenter:
             # enough detector hits in total, but never a dense stretch: scattered noise, not words
             self.metrics["vad_noise_segments_dropped"] += 1
             return None
-        return Utterance(uid, bytes(s.pcm), s.start, now, last_voiced=s.voiced)
+        return Utterance(
+            uid,
+            bytes(s.pcm),
+            s.start,
+            now,
+            last_voiced=s.voiced,
+            privacy_epoch=s.privacy_epoch,
+            during_deletion=s.during_deletion,
+        )
 
     def speaking(self):
         """People in the middle of real speech: an open candidate with a dense stretch, not just noise frames.
