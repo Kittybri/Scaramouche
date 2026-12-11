@@ -1253,6 +1253,31 @@ class Session:
                 if not self.busy() and not self.segmenter.speaking():
                     self.state = State.LISTENING
                 continue
+            # While their deletion is unfinished (failed and queued, not only running), nothing they say is acted on,
+            # a credential warning included (it was spoken, and went into the transcript and features); only a
+            # spoken leave is still obeyed, also if the lookup fails.
+            if self.deletion_pending and not (spoken_leave and not discloses_credential(text)):
+                try:
+                    pending = bool(await self.deletion_pending(uid))
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    # Fail closed without killing the transcription worker; leave after repeated failures
+                    # so the session never sits connected and deaf.
+                    self.privacy_check_failures += 1
+                    self.decision("privacy_check_failed", uid)
+                    await self.failure("privacy_check_unavailable")
+                    if self.privacy_check_failures >= 3:
+                        self.leave_after_failure("privacy_check_unavailable")
+                    if not self.busy() and not self.segmenter.speaking():
+                        self.state = State.LISTENING
+                    continue
+                self.privacy_check_failures = 0
+                if pending:
+                    self.decision("discarded_deletion_pending", uid)
+                    if not self.busy() and not self.segmenter.speaking():
+                        self.state = State.LISTENING
+                    continue
             if discloses_credential(text):
                 # As in text chat: a credential said aloud never reaches the model, the call transcript or a
                 # feature. If it was said to him, he says so instead of answering.
@@ -1288,28 +1313,6 @@ class Session:
                 if not self.busy() and not self.segmenter.speaking():
                     self.state = State.LISTENING
                 continue
-            if self.deletion_pending:
-                try:
-                    pending = bool(await self.deletion_pending(uid))
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    # Fail closed without killing the transcription worker; leave after repeated failures
-                    # so the session never sits connected and deaf.
-                    self.privacy_check_failures += 1
-                    self.decision("privacy_check_failed", uid)
-                    await self.failure("privacy_check_unavailable")
-                    if self.privacy_check_failures >= 3:
-                        self.leave_after_failure("privacy_check_unavailable")
-                    if not self.busy() and not self.segmenter.speaking():
-                        self.state = State.LISTENING
-                    continue
-                self.privacy_check_failures = 0
-                if pending:
-                    self.decision("discarded_deletion_pending", uid)
-                    if not self.busy() and not self.segmenter.speaking():
-                        self.state = State.LISTENING
-                    continue
             if not feature_still():
                 self.metrics["dropped_stale_jobs"] += 1
                 self.decision("discarded_after_privacy_check", uid)

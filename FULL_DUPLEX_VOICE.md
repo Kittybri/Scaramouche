@@ -318,13 +318,19 @@ the call transcript, passed to VC features, or saved for them, in the call or in
 work). If the bot restarts before the deletion has run again, it stays queued until they confirm the wipe again
 (`!forget all`).
 
-Privacy state is taken where the audio enters. The receive backend asks the deletion coordinator about each frame as it
-arrives, on Discord's receive thread (plain counters, no await, no lock), and queues the frame with the speaker's
-deletion epoch and whether their deletion is running. The segmenter keeps the epoch of a segment's first frame and marks
+Privacy state is taken where the audio enters. The reader's packet callback asks the deletion coordinator about each
+packet as it arrives from Discord (plain counters, no await, no lock), before the receiver's jitter buffer (up to 10
+packets) and Opus decoder hold it, and keeps the answer by (ssrc, sequence, timestamp) (the receiver's packets have
+`__slots__`); when the decoded audio is written, on the router thread, it is queued with that state (`deliver`), so a
+deletion that starts and finishes while audio sits in those buffers still marks it. A packet whose state cannot be read
+is dropped; audio from a packet the callback never saw is judged as it is written. The queued frame carries the
+speaker's deletion epoch and whether their deletion is running. The segmenter keeps the epoch of a segment's first frame and marks
 the segment when any frame was received during a deletion or under a later epoch, so audio that waited in the receive
 queue while a deletion started and finished is still dropped after transcription. Speech affected by a deletion is
-dropped before the credential check, so it cannot prompt a spoken warning that is then saved; a credential warning said
-for unaffected speech is saved under the utterance's own deletion epoch. Only a spoken leave is still obeyed.
+dropped before the credential check, and so is speech from someone whose deletion is unfinished (failed and queued, not
+only running), so neither can prompt a spoken warning, a transcript line or a feature callback; a credential warning
+said for unaffected speech is saved under the utterance's own deletion epoch. Only a spoken leave is still obeyed, also
+when the pending-deletion lookup fails.
 
 The reply length and the call transcript go from the session to the reply pipeline as arguments of their own
 (`transcript=`, `voice_length=`), never written into the context text and searched for again by marker: a display name

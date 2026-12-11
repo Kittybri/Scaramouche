@@ -835,6 +835,19 @@ def test_an_unclear_look_it_up_reaches_him_as_a_question_to_ask(runtime, monkeyp
     # and what must stay whole
     ("Look up flights to Kyoto and Osaka in May", "flights to Kyoto and Osaka in May"),
     ("Look up when Will and Grace aired", "when Will and Grace aired"),
+    # ASTRA's review of b56ea90 (#7): Title-case and contracted remarks, and a name in a script without capitals
+    ("Look up where to eat in Kyoto and Pearl Is At The Hospital", "where to eat in Kyoto"),
+    ("Look up where to eat in Kyoto and Pearl Tested Positive", "where to eat in Kyoto"),
+    ("Look up where to eat in Kyoto and Pearl's pregnant", "where to eat in Kyoto"),
+    ("Look up where to eat in Kyoto and Pearl's starting treatment", "where to eat in Kyoto"),
+    ("Look up where to eat in Kyoto and 珍珠 is pregnant", "where to eat in Kyoto"),
+    # (#8): joined places, titles and a shared predicate stay whole
+    ("Look up restaurants in Kyoto and Osaka open after midnight", "restaurants in Kyoto and Osaka open after midnight"),
+    ("Look up flights to Kyoto and Osaka in may", "flights to Kyoto and Osaka in may"),
+    ("Look up trains between London and Paris that leave before noon",
+     "trains between London and Paris that leave before noon"),
+    ("Look up who wrote War and Peace and when it was published", "who wrote War and Peace and when it was published"),
+    ("Look up how to reset my password and keep my account safe", "how to reset my password and keep my account safe"),
 ])
 def test_look_it_up_never_searches_a_remark_about_someone_else(runtime, monkeypatch, message, query):
     _, search = _enriched(runtime, monkeypatch, message, {"length": "long", "transcript": ""})

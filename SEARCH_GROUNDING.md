@@ -116,14 +116,21 @@ Search-result caches are process-only and bounded:
 
 Query cache keys contain a provider name plus a SHA-256 digest of the normalized query, not the user's raw text. Page-cache keys are validated public URLs. No authenticated or private content is fetched or cached. `build_grounding_bundle`, `search_with_fallback`, the search providers (`DuckDuckGoHTMLProvider`, `BraveSearchProvider`), `fetch_public_page`, and `SafeResolver` accept an optional `still` callback (forwarded from `bot._search_for` using the reply's combined privacy and voice-session speaker-epoch validity check) and recheck it immediately before every provider attempt, every provider endpoint retry (such as DuckDuckGo HTML→Lite), URL/DNS validation, and every public-page request and redirect hop so a withdrawn query or page retrieval stops immediately once deletion or topic-forget starts. In voice calls, unpunctuated `and` before a singular statement uses a three-outcome decision: keep whole only for joined capitalized names before the verb (with no `to <word>`, judging verbs in lowercase), cut when the preceding question already contains a verb or `to <word>` infinitive, and otherwise search nothing and ask what to look up (`SEARCH_UNCLEAR`) rather than guessing or truncating.
 
-A voice "look up …" request is cut before a remark joined by an unpunctuated "and" when what follows has a subject
-(one person or several joined by "and") and a verb: an auxiliary or modal in any form (negated ones included), a known
-verb, an irregular past form, a lowercase `-ed` word, or an object pronoun ("and Pearl tested positive", "and Pearl and
-Pat are at the clinic", "and Pearl can't go home"). A bare noun phrase is not a remark ("and Osaka in May"). When the
-question before "and" has capitals that carry no information (all caps, or "Where Is Kyoto"), it is judged as
-lowercase; when the parser cannot tell joined names from a remark ("when cats and dogs was released", "WHEN WILL AND
-JADA MET"), nothing is searched and he asks what to look up. A remark whose only verb is an unlisted `-s` form after a
-name ("and Pearl smokes") cannot be told from a plural noun ("and Osaka hotels") and is not cut.
+A voice "look up …" request is cut before a remark joined by an unpunctuated "and" (`_and_remark`) when what follows is
+a subject directly followed (one adverb allowed) by a finite verb. The subject is a name in any script (so "珍珠"), names
+joined by "and", "<name>'s <family member>", a determiner and a noun ("the doctor", "her mom"), or a single lowercase
+word; the verb is an auxiliary or modal in any case or contraction (not a Title-case one that is also a name: "Will",
+"May"), a past form (irregular, or `-ed` except names and participles a search uses as adjectives: "Fred",
+"combined", "ranked"), or the `-s` form of a known verb; a bare base form only after a joined subject ("Pearl and Pat
+leave"). "<name>'s" followed by a state, an `-ing` word (not a noun like "shopping") or an `-ed` word is a remark too.
+So "and Pearl Is At The Hospital", "and Pearl Tested Positive", "and Pearl's pregnant", "and Pearl's starting
+treatment" and "and 珍珠 is pregnant" are cut, while "restaurants in Kyoto and Osaka open after midnight", "flights to
+Kyoto and Osaka in may", "trains between London and Paris that leave before noon", "who wrote War and Peace and when it
+was published" and "how to reset my password and keep my account safe" stay whole. When the question before "and" has
+capitals that carry no information (all caps, or "Where Is Kyoto"), it is judged as lowercase; when the parser cannot
+tell joined names from a remark ("when cats and dogs was released", "WHEN WILL AND JADA MET"), nothing is searched and
+he asks what to look up. Known gap: a remark written entirely in another language ("and José está en el hospital") is
+not recognised.
 
 ## Error handling and observability
 

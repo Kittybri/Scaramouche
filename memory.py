@@ -1861,6 +1861,11 @@ class Memory:
             await db.execute("DELETE FROM roast_battles WHERE user1_id=? OR user2_id=?", (user_id, user_id))
             await db.execute("DELETE FROM user_preferences WHERE user_id=?", (user_id,))
             await db.execute("DELETE FROM dm_cooldown WHERE user_id=?", (user_id,))
+            # their own cooldowns ("user:<id>": proactive weather, status and avatar comments, quizzes, ...)
+            await db.execute(
+                "DELETE FROM phrase_cooldowns WHERE scope=? OR scope LIKE ?",
+                (f"user:{user_id}", f"user:{user_id}:%"),
+            )
             await db.execute("DELETE FROM bot_mutes WHERE user_id=?", (user_id,))
             await db.execute(
                 "DELETE FROM relationship_milestones "

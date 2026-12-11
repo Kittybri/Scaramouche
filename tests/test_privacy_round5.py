@@ -268,7 +268,7 @@ def test_proactive_weather_is_not_sent_or_rate_limited_after_deletion(runtime, m
         monkeypatch.setattr(runtime.asyncio, "sleep", fake_sleep)
         in_lookup, release = asyncio.Event(), asyncio.Event()
 
-        async def fetch_weather(location):
+        async def fetch_weather(location, still=None):
             in_lookup.set()
             await release.wait()
             return {"place": "Kyoto", "forecast": "Severe thunderstorms", "temperature": 70,
@@ -753,39 +753,5 @@ def test_forget_topic_during_learning_leaves_nothing_behind(runtime, monkeypatch
         else:
             assert replies and "dropped" in replies[0]
             assert mentions == set(), mentions
-
-    asyncio.run(check())
-
-
-def test_a_forget_that_outlasts_learnings_wait_deletes_again_once_it_ends(runtime, monkeypatch):
-    """If learning under way outlasts the forget's bounded wait, the topic is deleted again once that learning ends."""
-    from bot import TopicForgetFence
-
-    async def check():
-        fence = TopicForgetFence(settle_seconds=0.05)
-        monkeypatch.setattr(runtime, "TOPIC_FORGETS", fence)
-        forgot = AsyncMock(return_value={"memory": 1})
-        monkeypatch.setattr(runtime, "mem", NS(forget_memory_matches=forgot))
-        release = asyncio.Event()
-
-        async def learning():
-            async with fence.learning(1):
-                await release.wait()
-
-        learner = asyncio.create_task(learning())
-        await asyncio.sleep(0)
-        fence.begin(1)
-        assert await fence.settled(1) is False          # still learning when the wait ran out
-        runtime._forget_again_after_learning(1, "appointment")
-        await asyncio.sleep(0.05)
-        forgot.assert_not_awaited()                     # not before the learning ends...
-        release.set()
-        await learner
-        for _ in range(50):
-            if forgot.await_count:
-                break
-            await asyncio.sleep(0.01)
-        forgot.assert_awaited_once_with(1, "appointment")   # ...and once it has
-        assert fence._idle == {} and fence._learning == {}
 
     asyncio.run(check())

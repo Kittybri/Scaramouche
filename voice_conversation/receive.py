@@ -11,8 +11,9 @@ import json
 import logging
 import os
 import queue
+import threading
 import time
-from collections import Counter
+from collections import Counter, OrderedDict
 from importlib import metadata
 from typing import Protocol
 
@@ -63,12 +64,23 @@ def check_dependencies():
         discord.opus.Decoder()
 
 
+_UNSTAMPED = object()
+
+
 class ReceiveBackend:
     def __init__(self, participants, size=128, privacy_state=None):
         self.participants = participants
-        # privacy_state(uid) -> (deletion epoch, deletion running): read for each frame as it arrives, on the receive
-        # thread, so audio waiting in the queue keeps the state it was spoken in however late it is processed
+        # privacy_state(uid) -> (deletion epoch, deletion running): read for each packet as it arrives from Discord,
+        # on the reader thread, before the jitter buffer and the Opus decoder hold it (up to 10 packets, ~200 ms), and
+        # carried with its audio, so audio waiting anywhere keeps the state it was spoken in however late it is
+        # processed
         self.privacy_state = privacy_state
+        # (ssrc, sequence, timestamp) -> privacy state, from the packet callback until its audio is written. The
+        # library's packets have __slots__, so the state cannot travel on the packet itself; keyed by value, not
+        # id(), since a packet the jitter buffer drops could otherwise lend its id, and state, to a later one.
+        self._stamps = OrderedDict()
+        self._stamp_lock = threading.Lock()
+        self._stamp_limit = 4096
         self.frames = queue.Queue(maxsize=size)
         self.metrics = Counter()
         self.last_valid = time.monotonic()
@@ -84,14 +96,42 @@ class ReceiveBackend:
             member, self.vc.client.user.id, self.vc.channel.id, self.participants()
         )
 
-    def accept(self, member, pcm):
+    def stamp(self, uid, packet) -> bool:
+        """Record the speaker's privacy state for a packet as it arrives (reader thread). False: it could not be read,
+        and the packet is dropped."""
+        if self.privacy_state is None:
+            return True
+        try:
+            state = self.privacy_state(uid)
+        except Exception:
+            self.metrics["privacy_state_failures"] += 1
+            return False
+        key = (packet.ssrc, packet.sequence, packet.timestamp)
+        with self._stamp_lock:
+            self._stamps[key] = state
+            self._stamps.move_to_end(key)
+            while len(self._stamps) > self._stamp_limit:
+                self._stamps.popitem(last=False)
+        return True
+
+    def deliver(self, member, packet, pcm):
+        """Decoded audio from the packet router (router thread): accepted with the state its packet arrived in."""
+        key = (getattr(packet, "ssrc", None), getattr(packet, "sequence", None), getattr(packet, "timestamp", None))
+        with self._stamp_lock:
+            privacy = self._stamps.pop(key, _UNSTAMPED)
+        self.accept(member, pcm, privacy=privacy)
+
+    def accept(self, member, pcm, privacy=_UNSTAMPED):
         if not self.allows(member):
             return
         if len(pcm) != 3840:
             self.metrics["malformed_pcm"] += 1
             return
-        privacy = None
-        if self.privacy_state is not None:
+        if privacy is not _UNSTAMPED:
+            pass  # stamped when its packet arrived
+        elif self.privacy_state is None:
+            privacy = None
+        else:
             try:
                 privacy = self.privacy_state(member.id)
             except Exception:
@@ -145,6 +185,8 @@ class ReceiveBackend:
                         return
                     if not backend.allows(self.voice_client.guild.get_member(uid)):
                         backend.metrics["ineligible_speaker_drops"] += 1
+                        return
+                    if not backend.stamp(uid, packet):
                         return
                     backend.metrics["packets"] += 1
                     now = time.monotonic()
@@ -254,7 +296,7 @@ class ReceiveBackend:
             def write(self, member, data):
                 # PLC packets are not proof of successfully decrypted/decoded audio.
                 if data.packet:
-                    backend.accept(member, data.pcm)
+                    backend.deliver(member, data.packet, data.pcm)
 
             def cleanup(self):
                 pass

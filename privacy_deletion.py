@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import contextvars
 from dataclasses import dataclass
 import json
 import logging
@@ -18,6 +19,10 @@ ACTIVE = {"PENDING", "IN_PROGRESS", "RETRYABLE"}
 # The pending stage of a deletion that could not wait for a write already under way: it stays queued and runs
 # again by itself once that write is done.
 WRITES_IN_PROGRESS = "writes_in_progress"
+# The write slots this task (and tasks it starts) holds, as (user_id, epoch): a write made inside the handling of a
+# message belongs to that message, so it is checked against the epoch the message was admitted under, also when the
+# write itself names no epoch.
+_HELD = contextvars.ContextVar("privacy_write_slots", default=())
 
 
 @dataclass(frozen=True)
@@ -32,6 +37,25 @@ class DeletionResult:
     @property
     def complete(self) -> bool:
         return self.status == "COMPLETE"
+
+
+class _TopicFence:
+    def __init__(self, coordinator, user_id):
+        self._coordinator = coordinator
+        self._user_id = user_id
+
+    async def settled(self, *, on_wait=None, notice_after=10.0) -> None:
+        """Wait until nothing of theirs admitted before the forget is still under way (the forget's own handling
+        aside). on_wait() is awaited once if that takes longer than notice_after seconds."""
+        coordinator, user_id = self._coordinator, self._user_id
+        own = sum(1 for u, _ in _HELD.get() if u == user_id)
+        started = time.monotonic()
+        noticed = False
+        while coordinator._writers[user_id] > own:
+            if on_wait is not None and not noticed and time.monotonic() - started >= notice_after:
+                noticed = True
+                await on_wait()
+            await asyncio.sleep(0.02)
 
 
 class PrivacyDeletionCoordinator:
@@ -56,10 +80,13 @@ class PrivacyDeletionCoordinator:
         # Per-person lock so deletions for the same person run one at a time; deleted when idle so a lock never
         # outlives the event loop it was created in (Python 3.9).
         self._turns = {}
-        # When each person's latest deletion in this process started (time.time()). With the started_at of the
-        # jobs ledger (kept retention_days) it tells what was written before their deletion: Discord still holds
-        # those messages, and they must not be used again.
-        self._started = {}
+        # When each person's latest deletion in this process finished (time.time()). With completed_at in the jobs
+        # ledger (kept retention_days) it tells what was written before or while their data was deleted: Discord
+        # still holds those messages, and they must not be used again.
+        self._completed = {}
+        # A "!forget <topic>" under way for the person (see forgetting()): new writes wait for it.
+        self._fencing = collections.Counter()
+        self.fence_wait_seconds = 60.0
 
     def write_epoch(self, user_id: int) -> int:
         """Take this when a reply for the user starts; pass it to writes() when the reply saves anything."""
@@ -74,19 +101,51 @@ class PrivacyDeletionCoordinator:
         running or started after the reply did (epoch). A deletion waits up to settle_seconds for writes already
         under way; for one still running after that it deletes, stays queued and runs again once it is done, so
         whatever is written here is deleted with the rest."""
-        epoch = self._epochs[user_id] if epoch is None else epoch
+        held = _HELD.get()
+        if epoch is None:
+            # inside the handling of something admitted earlier, a write belongs to it
+            epoch = next((e for u, e in reversed(held) if u == user_id), self._epochs[user_id])
         if self._deleting[user_id] or self._epochs[user_id] != epoch:
             yield False
             return
+        if self._fencing[user_id]:
+            # a write made after a topic forget started waits for it to finish, so the forget cannot delete it
+            deadline = time.monotonic() + self.fence_wait_seconds
+            while self._fencing[user_id] and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+            if self._fencing[user_id] or self._deleting[user_id] or self._epochs[user_id] != epoch:
+                yield False
+                return
         self._writers[user_id] += 1
+        token = _HELD.set(held + ((user_id, epoch),))
         try:
             yield True
         finally:
+            try:
+                _HELD.reset(token)
+            except ValueError:  # left from another context than it was entered in
+                pass
             self._writers[user_id] -= 1
             if self._writers[user_id] <= 0:
                 del self._writers[user_id]
                 if self._owed(user_id):
                     self._finish_later(user_id)
+
+    @contextlib.asynccontextmanager
+    async def forgetting(self, user_id: int):
+        """A "!forget <topic>" of the person. Everything of theirs already under way is withdrawn (their epoch moves
+        on, so none of it saves anything more), new writes of theirs wait until the forget is done, and settled()
+        waits for what is still under way to end: deleted after that, a forgotten topic cannot come back, and nothing
+        they said after the forget is deleted. Runs one at a time with their deletions."""
+        async with self._turn(user_id):
+            self._epochs[user_id] += 1
+            self._fencing[user_id] += 1
+            try:
+                yield _TopicFence(self, user_id)
+            finally:
+                self._fencing[user_id] -= 1
+                if self._fencing[user_id] <= 0:
+                    del self._fencing[user_id]
 
     def _owed(self, user_id: int) -> bool:
         """A deletion that could not wait for a write runs again once no write of theirs is under way and no deletion
@@ -173,11 +232,11 @@ class PrivacyDeletionCoordinator:
 
     async def deletion_cutoff(self, user_id: int) -> float | None:
         """Anything this person wrote at or before the returned time (time.time() seconds) may no longer be used:
-        when their latest deletion started, or infinity while one is running or unfinished; None when they have no
-        deletion on record. Reads only; stores nothing."""
+        when their latest deletion finished (what they wrote while it ran was deleted too, or refused), or infinity
+        while one is running or unfinished; None when they have no deletion on record. Reads only; stores nothing."""
         if self._deleting[user_id]:
             return float("inf")
-        started = self._started.get(user_id)
+        finished = self._completed.get(user_id)
         db = await self._connect()
         try:
             exists = await (await db.execute(
@@ -185,7 +244,7 @@ class PrivacyDeletionCoordinator:
             )).fetchone()
             if exists:
                 row = await (await db.execute(
-                    "SELECT MAX(created_at), "
+                    "SELECT MAX(CASE WHEN status='COMPLETE' THEN completed_at END), "
                     "MAX(CASE WHEN status IN ('PENDING','IN_PROGRESS','RETRYABLE') THEN 1 ELSE 0 END) "
                     "FROM privacy_deletion_jobs WHERE user_id=?",
                     (user_id,),
@@ -193,12 +252,12 @@ class PrivacyDeletionCoordinator:
                 if row and row[1]:
                     return float("inf")
                 if row and row[0] is not None:
-                    started = max(started or 0.0, float(row[0]))
+                    finished = max(finished or 0.0, float(row[0]))
         finally:
             await db.close()
         if self._deleting[user_id]:
             return float("inf")
-        return started
+        return finished
 
     async def unfinished(self, request_id: str) -> bool:
         """Whether this deletion request is still unfinished (a retry button retries only its own request)."""
@@ -302,7 +361,6 @@ class PrivacyDeletionCoordinator:
     async def run(self, user_id: int, *, create: bool = True) -> DeletionResult | None:
         self._epochs[user_id] += 1
         self._deleting[user_id] += 1
-        self._started[user_id] = time.time()
         try:
             async with self._turn(user_id):
                 return await self._delete(user_id, create=create)
@@ -322,7 +380,6 @@ class PrivacyDeletionCoordinator:
                 return None
             self._epochs[user_id] += 1
             self._deleting[user_id] += 1
-            self._started[user_id] = time.time()
             try:
                 return await self._delete(user_id, retried=request_id)
             finally:
@@ -391,6 +448,7 @@ class PrivacyDeletionCoordinator:
             return DeletionResult(request_id, user_id, "RETRYABLE", tuple(completed), WRITES_IN_PROGRESS,
                                   WRITES_IN_PROGRESS)
         await self._checkpoint(request_id, completed, status="COMPLETE")
+        self._completed[user_id] = time.time()
         await self.prune()
         return DeletionResult(request_id, user_id, "COMPLETE", tuple(completed))
 
