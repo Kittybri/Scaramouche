@@ -1408,6 +1408,55 @@ async def _handle_partner_message(message, target_info: dict | None = None) -> b
         log_error("handle_partner_message", e)
     return True
 
+# "!forget <topic>": Discord still holds what they wrote about it. For FORGOTTEN_TOPIC_SECONDS (in this process only;
+# nothing is stored) a message of theirs from before the forget that mentions the topic is left out wherever the bot
+# reads channel history again: the channel context, quoted messages and duo autoplay.
+FORGOTTEN_TOPIC_SECONDS = 14 * 86400
+_FORGOTTEN_TOPICS = {}  # user id -> [(lowercase topic, when it was forgotten)]
+
+
+def _remember_forgotten_topic(user_id, topic):
+    needle = (topic or "").strip().lower()[:80]
+    if not needle:
+        return
+    now = time.time()
+    kept = [(n, at) for n, at in _FORGOTTEN_TOPICS.get(user_id, []) if now - at < FORGOTTEN_TOPIC_SECONDS]
+    kept.append((needle, now))
+    _FORGOTTEN_TOPICS[user_id] = kept[-50:]
+
+
+def _mentions_forgotten_topic(user_id, content, written) -> bool:
+    entries = _FORGOTTEN_TOPICS.get(user_id)
+    if not entries:
+        return False
+    now = time.time()
+    live = [(n, at) for n, at in entries if now - at < FORGOTTEN_TOPIC_SECONDS]
+    if len(live) != len(entries):
+        if live:
+            _FORGOTTEN_TOPICS[user_id] = live
+        else:
+            _FORGOTTEN_TOPICS.pop(user_id, None)
+    lowered = (content or "").lower()
+    return any(needle in lowered and written <= at for needle, at in live)
+
+
+def _bot_reply_withheld(msg, exclude=()) -> bool:
+    """A bot's message replying to someone left out of this read, or mentioning a topic the person it replied to
+    forgot ("Your clinic appointment, noted.")."""
+    target = getattr(getattr(msg, "reference", None), "resolved", None)
+    target_author = getattr(target, "author", None)
+    target_id = getattr(target_author, "id", None)
+    if target_id is None or getattr(target_author, "bot", False):
+        return False
+    if target_id in exclude:
+        return True
+    try:
+        written = msg.created_at.timestamp()
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        written = 0.0
+    return _mentions_forgotten_topic(target_id, getattr(msg, "content", ""), written)
+
+
 async def _written_before_deletion(msg, checked=None, contributors=None) -> bool:
     """Whether a Discord message may no longer be used because its (human) author's data was deleted after it was
     written, or a deletion of theirs is under way. Discord keeps such messages; the bot does not reuse them.
@@ -1430,9 +1479,25 @@ async def _written_before_deletion(msg, checked=None, contributors=None) -> bool
     cutoff = checked[author.id]
     if cutoff is not None and written <= cutoff:
         return True
+    if _mentions_forgotten_topic(author.id, getattr(msg, "content", ""), written):
+        return True  # about a topic they had forgotten
     if contributors is not None:
         contributors.setdefault(author.id, epoch)
     return False
+
+
+@contextlib.asynccontextmanager
+async def _contributors_writing(contributors):
+    """Hold a write slot for each person whose words a save is made from, at the epoch their words were read under:
+    False if any of their deletions has started since; otherwise one that starts now waits for the save (or deletes
+    again once it is done), so the save cannot outlive it."""
+    async with contextlib.AsyncExitStack() as stack:
+        admitted = True
+        for uid, epoch in sorted((contributors or {}).items()):
+            if not await stack.enter_async_context(PRIVACY_DELETION.writes(uid, epoch)):
+                admitted = False
+                break
+        yield admitted
 
 
 def _contributors_current(contributors) -> bool:
@@ -1444,8 +1509,12 @@ def _contributors_current(contributors) -> bool:
 
 
 # ── Channel context ───────────────────────────────────────────────────────────
-async def fetch_channel_context(channel, limit: int | None = None, contributors: dict | None = None) -> str:
-    """contributors: filled with {author id: deletion epoch} of every person whose words are in what is returned."""
+async def fetch_channel_context(
+    channel, limit: int | None = None, contributors: dict | None = None, exclude=None,
+) -> str:
+    """contributors: filled with {author id: deletion epoch} of every person whose words are in what is returned.
+    exclude: people whose messages, and quotes of them, are left out."""
+    exclude = exclude or ()
     try:
         if not hasattr(channel, 'history'): return ""
         limit = limit or CONFIG.channel_context_limit
@@ -1459,6 +1528,10 @@ async def fetch_channel_context(channel, limit: int | None = None, contributors:
                 is_self = (bot_user and msg.author == bot_user) or msg.author == bot.user
                 is_partner = PARTNER_BOT_ID and msg.author.id == PARTNER_BOT_ID
                 if not is_self and not is_partner: continue
+            if getattr(msg.author, "id", None) in exclude:
+                continue
+            if msg.author.bot and _bot_reply_withheld(msg, exclude):
+                continue  # his reply to someone left out, or repeating a topic they forgot
             if await _written_before_deletion(msg, withdrawn, contributors):
                 continue  # written before its author's data was deleted
             text = msg.content[:150].strip()
@@ -1490,6 +1563,7 @@ async def fetch_channel_context(channel, limit: int | None = None, contributors:
             if (
                 msg.reference and msg.reference.resolved
                 and not isinstance(msg.reference.resolved, discord.DeletedReferencedMessage)
+                and getattr(getattr(msg.reference.resolved, "author", None), "id", None) not in exclude
                 and not await _written_before_deletion(msg.reference.resolved, withdrawn, contributors)
             ):
                 ref = msg.reference.resolved
@@ -1662,19 +1736,25 @@ async def _resolve_weather_location(location: str) -> tuple[float, float] | None
 
 
 async def _fetch_nws_weather(location: str, still=None) -> dict | None:
-    """still: rechecked before every request (geocoding and each weather.gov call); None once it fails, so a place
-    whose owner's data was deleted meanwhile is not sent anywhere more."""
-    def withdrawn():
-        return still is not None and not still()
+    """still: a check, plain or async (their data not deleted, weather still on for this place), rechecked before every
+    request (geocoding and each weather.gov call) and before the result is cached; None once it fails, so a place whose
+    owner deleted it, or turned weather off, is sent nowhere more."""
+    async def withdrawn():
+        if still is None:
+            return False
+        ok = still()
+        if asyncio.iscoroutine(ok) or isinstance(ok, asyncio.Future):
+            ok = await ok
+        return not ok
 
     cache_key = (location or "").strip().casefold()
     cached = _weather_cache.get(cache_key)
     if cached and time.time() - cached[0] < 3600:
-        return None if withdrawn() else cached[1]
-    if withdrawn():
+        return None if await withdrawn() else cached[1]
+    if await withdrawn():
         return None
     coords = await _resolve_weather_location(location)
-    if not coords or withdrawn():
+    if not coords or await withdrawn():
         return None
 
     lat, lon = coords
@@ -1683,7 +1763,7 @@ async def _fetch_nws_weather(location: str, still=None) -> dict | None:
     headers = {"User-Agent": NWS_USER_AGENT, "Accept": "application/geo+json"}
     timeout = aiohttp.ClientTimeout(total=12)
     async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
-        if withdrawn():
+        if await withdrawn():
             return None
         async with session.get(f"https://api.weather.gov/points/{lat:.4f},{lon:.4f}") as resp:
             if resp.status != 200:
@@ -1699,11 +1779,11 @@ async def _fetch_nws_weather(location: str, still=None) -> dict | None:
 
         forecast_data = {}
         hourly_data = {}
-        if forecast_url and not withdrawn():
+        if forecast_url and not await withdrawn():
             async with session.get(forecast_url) as resp:
                 if resp.status == 200:
                     forecast_data = await resp.json()
-        if withdrawn():
+        if await withdrawn():
             return None
         if hourly_url:
             async with session.get(hourly_url) as resp:
@@ -1724,6 +1804,8 @@ async def _fetch_nws_weather(location: str, still=None) -> dict | None:
         "wind_direction": hourly_period.get("windDirection") or forecast_period.get("windDirection") or "",
         "precipitation": precip.get("value"),
     }
+    if await withdrawn():
+        return None
     _weather_cache[cache_key] = (time.time(), result)
     return result
 
@@ -2289,13 +2371,20 @@ _REMARK_FUNCTION_WORDS = frozenset({
 })
 _REMARK_ADVERBS = frozenset({
     "just", "still", "also", "really", "finally", "never", "already", "recently", "now", "actually", "apparently",
-    "probably", "basically", "suddenly", "literally", "officially",
+    "probably", "basically", "suddenly", "literally", "officially", "almost", "nearly", "barely", "always", "often",
+    "sometimes", "even", "kinda", "sorta", "totally", "seriously", "honestly", "maybe", "definitely", "supposedly",
 })
+# What opens an aside: "and by the way Pearl has cancer", "and btw ...": whatever follows is not part of the question
+_ASIDE_OPENERS = ("by the way", "btw", "fyi", "for your information", "between us", "off topic", "unrelated")
+# What may come before a verb without making the words after "and" a remark of their own: "and when it was
+# published", "and Paris that leave before noon", "and Osaka in May"
+_REMARK_BLOCKERS = _REMARK_WH | _REMARK_FUNCTION_WORDS | frozenset({"which", "who", "whose", "that", "where"})
 # Family and the like: "Pearl's mom is at the hospital"
 _REMARK_KIN = frozenset({
     "mom", "mum", "mother", "dad", "father", "sister", "brother", "wife", "husband", "son", "daughter", "girlfriend",
     "boyfriend", "partner", "friend", "cousin", "aunt", "uncle", "grandma", "grandpa", "grandmother", "grandfather",
-    "kid", "kids", "baby", "boss", "roommate", "parents", "family", "fiance", "fiancee", "niece", "nephew",
+    "kid", "kids", "baby", "boss", "roommate", "parents", "family", "fiance", "fiancee", "niece", "nephew", "ex", "stepmom", "stepdad",
+    "sibling", "siblings", "twin", "therapist", "doctor", "landlord", "coworker", "neighbor", "neighbour", "bestie",
 })
 # "<name>'s <state>": "Pearl's pregnant", "Pearl's sick"; any -ing ("Pearl's starting treatment") or -ed word
 # ("Pearl's engaged") is one too, except a noun ending in -ing ("Tokyo's shopping streets")
@@ -2354,6 +2443,21 @@ def _name_word(word: str) -> bool:
     )
 
 
+def _strong_verb(word: str) -> bool:
+    """An auxiliary, modal or past form: a verb even after an unknown subject (no bare -s, no base form)."""
+    low = _remark_norm(word)
+    if word[:1].isupper() and not word.isupper() and low in _NAME_AUX:
+        return False
+    return (
+        low in _REMARK_AUX or low in _REMARK_IRREGULAR
+        or (len(low) >= 4 and low.endswith("ed") and low not in _NOT_PAST)
+    )
+
+
+def _adverb(low: str) -> bool:
+    return low in _REMARK_ADVERBS or (len(low) >= 5 and low.endswith("ly") and low not in {"family", "italy", "july", "lily", "holly", "sally", "emily", "early", "only", "daily", "weekly", "monthly", "yearly", "fly", "reply", "supply", "apply", "rely", "ally"})
+
+
 def _and_remark(after: str) -> bool:
     """Whether what follows an unpunctuated "and" is a remark about someone rather than more of the question: a
     subject (a name in any script, names joined by "and", "<name>'s <family member>", a determiner and a noun, or
@@ -2362,17 +2466,39 @@ def _and_remark(after: str) -> bool:
     home", "and Pearl's pregnant", "and 珍珠 is pregnant", "and the doctor said ..."; not "and Osaka in May", "and
     Osaka open after midnight", "and Paris that leave before noon", "and Peace and when it was published", "and keep
     my account safe", "and what Messi said"."""
+    text = " ".join((after or "").split()).lower()
+    if any(text == opener or text.startswith(opener + " ") for opener in _ASIDE_OPENERS):
+        return len(text.split()) > len(next(o for o in _ASIDE_OPENERS if text.startswith(o)).split())
     words = _REMARK_TOKEN.findall(after)[:8]
     if len(words) < 2:
         return False
     low = [_remark_norm(word) for word in words]
     if low[0] in _REMARK_WH or (low[0].endswith("'s") and low[0][:-2] in _REMARK_WH):
         return False
+    if _subject_then_verb(words, low):
+        return True
+    # When unsure, cautious: a subject followed within a few words by an auxiliary, modal or past form, with nothing
+    # before it that makes it part of the question ("and Pearl's little sister was discharged", "and Pearl almost
+    # died"); not "and when it was published", "and Paris that leave", "and Osaka in May"
+    if not (_name_word(words[0]) or low[0].endswith("'s") or low[0] in _REMARK_DETERMINERS):
+        return False
+    for i in range(1, min(len(words), 6)):
+        if low[i] in _REMARK_BLOCKERS and not _adverb(low[i]):
+            return False
+        if _strong_verb(words[i]):
+            return True
+    return False
+
+
+def _subject_then_verb(words, low) -> bool:
     plural = False
+    person = False  # "<name>'s <relation>": a person, so any -s word after it is their verb ("Pearl's ex threatens")
     if low[0].endswith("'s") and (_name_word(words[0]) or words[0].islower()):
         following = low[1]
         if following in _REMARK_KIN:
-            i = 2                                               # "Pearl's mom ..."
+            i, person = 2, True                                 # "Pearl's mom ..."
+        elif len(words) > 2 and low[2] in _REMARK_KIN:
+            i, person = 3, True                                 # "Pearl's little sister ..."
         else:
             return (
                 following in _REMARK_STATES
@@ -2406,9 +2532,13 @@ def _and_remark(after: str) -> bool:
         i = 1                                                   # "pearl is", "dogs was"
     else:
         return False
-    if i < len(words) and low[i] in _REMARK_ADVERBS:
-        i += 1
-    return i < len(words) and _finite_verb(words[i], plural)
+    while i < len(words) and _adverb(low[i]):
+        i += 1                                                  # "just", "almost", "recently"
+    if i >= len(words):
+        return False
+    if person and len(low[i]) >= 4 and low[i].endswith("s") and not low[i].endswith("ss"):
+        return True
+    return _finite_verb(words[i], plural)
 
 
 # Words whose capital letter says nothing about being a name: in "Where Is Kyoto" or "WHERE IS OSAKA" the casing
@@ -2639,7 +2769,9 @@ async def _channel_context_for(request) -> str:
     if request.channel_obj and hasattr(request.channel_obj, "history"):
         # who is quoted in it, so a deletion of one of them that starts before the reply is made can be caught
         contributors = {}
-        text = await fetch_channel_context(request.channel_obj, contributors=contributors)
+        text = await fetch_channel_context(
+            request.channel_obj, contributors=contributors, exclude=getattr(request, "channel_excluded", None),
+        )
         recorded = getattr(request, "channel_contributors", None)
         if isinstance(recorded, dict):
             recorded.clear()
@@ -2651,6 +2783,22 @@ async def _channel_context_for(request) -> str:
                 pass
         return text
     return ""
+
+
+def _exclude_stale_contributors(request) -> None:
+    contributors = getattr(request, "channel_contributors", None) or {}
+    stale = {
+        uid for uid, epoch in contributors.items()
+        if PRIVACY_DELETION.deleting(uid) or PRIVACY_DELETION.write_epoch(uid) != epoch
+    }
+    excluded = getattr(request, "channel_excluded", None)
+    if isinstance(excluded, set):
+        excluded.update(stale)
+    else:
+        try:
+            request.channel_excluded = set(excluded or ()) | stale
+        except (AttributeError, TypeError):
+            pass
 
 
 def _channel_context_current(request) -> bool:
@@ -2685,8 +2833,9 @@ async def _generate_character_reply(context):
         if not _still_theirs(context.request):
             raise ReplyWithdrawn()
         if not _channel_context_current(context.request):
-            # Someone quoted in the channel context had their data deleted since it was read: read it again without
-            # them (fetch_channel_context leaves them out now) before anything more goes to the model.
+            # Someone quoted in the channel context had their data deleted, or forgot a topic, since it was read: read
+            # it again without them (their messages and quotes of them) before anything more goes to the model.
+            _exclude_stale_contributors(context.request)
             context.channel_prompt = await _channel_context_for(context.request)
             if not _still_theirs(context.request) or not _channel_context_current(context.request):
                 raise ReplyWithdrawn()
@@ -2995,9 +3144,10 @@ async def get_response(user_id, channel_id, user_message, user, display_name,
         effective_still = lambda _a=privacy_still, _b=still: bool(_a()) and bool(_b())
     else:
         effective_still = still if still is not None else privacy_still
-    # A "!forget <topic>" of theirs that starts meanwhile moves their epoch on too, so it withdraws learning.
+    # A "!forget <topic>" of theirs that starts meanwhile moves their epoch on too, so it withdraws learning; so does
+    # a deletion of anyone whose channel messages the reply was made from.
     def learning_still():
-        return effective_still is None or bool(effective_still())
+        return (effective_still is None or bool(effective_still())) and _channel_context_current(request)
     request = ResponseRequest(
         user_id, channel_id, user_message, display_name, author_mention,
         use_search, extra_context, is_owner, channel_obj, is_dm,
@@ -3008,6 +3158,12 @@ async def get_response(user_id, channel_id, user_message, user, display_name,
     interaction = interaction or current_or_classify(
         user_message, user, user_id=user_id, channel_id=channel_id, is_dm=is_dm,
     )
+    try:
+        # whose channel messages this reply is made from, for its delivery: a voice note, the home relay and the
+        # saves stop if one of them is deleted (plain text already made may still go out, unsaved)
+        interaction.reply_contributors = request.channel_contributors
+    except AttributeError:
+        pass
     context = None
     withdrawn = False
     try:
@@ -3041,9 +3197,11 @@ async def get_response(user_id, channel_id, user_message, user, display_name,
         )
 
     refreshed_user = context.user
-    async with PRIVACY_DELETION.writes(user_id, privacy_epoch) as may_write:
+    async with PRIVACY_DELETION.writes(user_id, privacy_epoch) as may_write, \
+            _contributors_writing(request.channel_contributors) as contributors_current:
         if (
             not may_write
+            or not contributors_current
             or withdrawn
             or not learning_still()
         ):
@@ -3078,8 +3236,9 @@ async def get_response(user_id, channel_id, user_message, user, display_name,
         _response_error("finalize", exc, request)
         reply = fallback_reply(BOT_NAME, context.recent_replies)
     if not defer_delivery:
-        async with PRIVACY_DELETION.writes(user_id, privacy_epoch) as may_write:
-            if may_write and not withdrawn and learning_still():
+        async with PRIVACY_DELETION.writes(user_id, privacy_epoch) as may_write, \
+                _contributors_writing(request.channel_contributors) as contributors_current:
+            if may_write and contributors_current and not withdrawn and learning_still():
                 await _record_generated_reply_state(user_id, reply, channel_id=channel_id)
     return reply
 
@@ -3098,10 +3257,12 @@ async def _record_generated_reply_state(user_id, reply, *, channel_id=None):
             logger.warning("self behavior event failed", extra={"user_id": user_id, "error_category": type(exc).__name__})
 
 
-async def _record_delivered_reply(user_id, reply, privacy_epoch=None):
-    """Record generated-output state only after the staged pipeline delivers it."""
-    async with PRIVACY_DELETION.writes(user_id, privacy_epoch) as may_write:
-        if may_write:
+async def _record_delivered_reply(user_id, reply, privacy_epoch=None, contributors=None):
+    """Record generated-output state only after the staged pipeline delivers it. contributors: {user id: epoch} of
+    whoever's channel messages it was made from; not saved if one of them was deleted since."""
+    async with PRIVACY_DELETION.writes(user_id, privacy_epoch) as may_write, \
+            _contributors_writing(contributors) as contributors_current:
+        if may_write and contributors_current:
             await _record_generated_reply_state(user_id, reply)
 
 
@@ -3357,6 +3518,11 @@ async def typing_delay(text):
         max(.3, min(.4 + len(text.split()) * .06, 3.5) + random.uniform(-.3, .5))
     )
 
+def _scene_key(ctx):
+    """Where a conversation's scene is kept: the channel in a server, their user ID in a DM (as replies to DMs use)."""
+    return ctx.author.id if getattr(ctx, "guild", None) is None else ctx.channel.id
+
+
 async def _setup(ctx, epoch=None):
     """Make sure they have a profile. epoch: their deletion epoch when the command came in (by default the one their
     message was admitted under): a deletion that started since makes nothing (it used to make their account again
@@ -3368,7 +3534,9 @@ async def _setup(ctx, epoch=None):
             if not may_write:
                 return None
             await mem.upsert_user(ctx.author.id, str(ctx.author), ctx.author.display_name)
-        return await mem.get_user(ctx.author.id)
+            # inside the write too: reading a profile makes its preferences row (outside, after a deletion had
+            # finished, that row was made again)
+            return await mem.get_user(ctx.author.id)
     except Exception as e:
         log_error("_setup", e); return None
 
@@ -3982,7 +4150,7 @@ async def _weather_proactive_loop():
                 # place goes to the weather service, and before each of its requests
                 if not await opted_in():
                     continue
-                data = await _fetch_nws_weather(candidate["weather_location"], still=still)
+                data = await _fetch_nws_weather(candidate["weather_location"], still=opted_in)
                 if not still():
                     continue
                 significance = significant_weather(data)
@@ -5047,6 +5215,10 @@ def _find_media_attachments(message, reference_message=None):
     return image, video
 
 
+def _media_owners(interaction, from_reference):
+    return getattr(interaction, "reference_contributors", None) if from_reference else None
+
+
 def _media_still(prepared, interaction, from_reference=False):
     """Still for reading and answering a picture or video: the requester's, and for one in the message they reply
     to, also its author's (whose deletion used to let their picture reach the vision model and his answer be saved)."""
@@ -5057,15 +5229,19 @@ def _media_still(prepared, interaction, from_reference=False):
     return lambda: (still is None or bool(still())) and _contributors_current(owners)
 
 
-async def _remember_media_delivery(message, interaction, prepared, kind, reply, still=None):
+async def _remember_media_delivery(message, interaction, prepared, kind, reply, still=None, owners=None):
+    """owners: {user id: epoch} of whoever posted the picture or video when it was quoted; their deletion is held off
+    (or refuses the save) for the whole of it, and both messages are saved together or not at all."""
     try:
-        async with PRIVACY_DELETION.writes(prepared.user_id, getattr(interaction, "privacy_epoch", None)) as may_write:
-            if may_write and (still is None or still()):  # not if their data was deleted while it was being made
-                await mem.add_message(
-                    prepared.user_id, prepared.channel_id, "user",
-                    f"[{kind}]{' — '+prepared.content if prepared.content else ''}",
-                )
-                await mem.add_message(prepared.user_id, prepared.channel_id, "assistant", reply)
+        async with PRIVACY_DELETION.writes(prepared.user_id, getattr(interaction, "privacy_epoch", None)) as may_write, \
+                _contributors_writing(owners) as owners_current:
+            # not if their data, or the quoted author's, was deleted while it was being made
+            current = lambda: (still is None or still()) and _contributors_current(owners)
+            if may_write and owners_current and current():
+                await mem.add_messages(prepared.user_id, prepared.channel_id, [
+                    ("user", f"[{kind}]{' — '+prepared.content if prepared.content else ''}"),
+                    ("assistant", reply),
+                ], still=current)
     except asyncio.CancelledError:
         raise
     except (sqlite3.OperationalError, sqlite3.IntegrityError) as exc:
@@ -5172,7 +5348,8 @@ async def _handle_video_media(message, interaction, prepared, video, *, from_ref
         return
     reply = strip_narration(reply)
     await message.reply(reply)
-    await _remember_media_delivery(message, interaction, prepared, "video", reply, still)
+    await _remember_media_delivery(message, interaction, prepared, "video", reply, still,
+                                   _media_owners(interaction, from_reference))
     await maybe_react(message, prepared.romance, interaction, **qai_kwargs)
 
 
@@ -5243,7 +5420,8 @@ async def _handle_image_media(message, interaction, prepared, image, *, from_ref
     if not reply or not still_ok():
         return
     await message.reply(reply)
-    await _remember_media_delivery(message, interaction, prepared, "image", reply, still)
+    await _remember_media_delivery(message, interaction, prepared, "image", reply, still,
+                                   _media_owners(interaction, from_reference))
     await maybe_react(message, prepared.romance, interaction, **qai_kwargs)
 
 
@@ -5758,9 +5936,16 @@ async def _apply_post_response_effects(message, interaction, prepared):
 
 async def _record_assistant_delivery(message, interaction, prepared, content):
     try:
-        async with PRIVACY_DELETION.writes(prepared.user_id, getattr(interaction, "privacy_epoch", None)) as may_write:
-            if may_write:  # not if their data was deleted while the reply was being made
-                await mem.add_message(prepared.user_id, prepared.channel_id, "assistant", content)
+        async with PRIVACY_DELETION.writes(prepared.user_id, getattr(interaction, "privacy_epoch", None)) as may_write, \
+                _contributors_writing(getattr(interaction, "reply_contributors", None)) as contributors_current:
+            # not if their data, or that of anyone it was made from, was deleted while the reply was being made
+            made_from = getattr(interaction, "reply_contributors", None)
+            if may_write and contributors_current:
+                if made_from:
+                    await mem.add_messages(prepared.user_id, prepared.channel_id, [("assistant", content)],
+                                           still=lambda: _contributors_current(made_from))
+                else:
+                    await mem.add_message(prepared.user_id, prepared.channel_id, "assistant", content)
     except asyncio.CancelledError:
         raise
     except (sqlite3.OperationalError, sqlite3.IntegrityError) as exc:
@@ -5786,6 +5971,11 @@ async def _run_home_roommate_side_effect(
 async def _deliver_normal_reply(message, interaction, prepared, reply):
     mood = prepared.user.get("mood", 0)
     still = _still_for_interaction(prepared.user_id, interaction)
+    made_from = getattr(interaction, "reply_contributors", None)
+    if made_from:
+        # spoken, relayed or saved only while everyone whose channel messages it was made from is undeleted;
+        # plain text already made may still go out (unsaved)
+        still = (lambda _base=still, _from=made_from: (_base is None or bool(_base())) and _contributors_current(_from))
     reference = prepared.reference_message
     reply_to_self_audio = bool(
         getattr(getattr(reference, "author", None), "id", 0) == getattr(bot.user, "id", 0)
@@ -5829,7 +6019,7 @@ async def _deliver_normal_reply(message, interaction, prepared, reply):
                 await _record_assistant_delivery(
                     message, interaction, prepared, f"[voice message] {reply}",
                 )
-                await _record_delivered_reply(prepared.user_id, reply, getattr(interaction, "privacy_epoch", None))
+                await _record_delivered_reply(prepared.user_id, reply, getattr(interaction, "privacy_epoch", None), made_from)
                 if still is None or still():
                     await _run_home_roommate_side_effect(
                         message, interaction, user_id=prepared.user_id,
@@ -5892,7 +6082,7 @@ async def _deliver_normal_reply(message, interaction, prepared, reply):
             _pipeline_error("text_delivery_continuation", exc, message, interaction, subsystem="delivery")
             break
     await _record_assistant_delivery(message, interaction, prepared, reply)
-    await _record_delivered_reply(prepared.user_id, reply, getattr(interaction, "privacy_epoch", None))
+    await _record_delivered_reply(prepared.user_id, reply, getattr(interaction, "privacy_epoch", None), made_from)
     if still is None or still():
         await _run_home_roommate_side_effect(
             message, interaction, user_id=prepared.user_id,
@@ -7278,7 +7468,7 @@ async def remember_cmd(ctx,*,text:str=None):
         await mem.add_memory_event(ctx.author.id, "manual", text[:220], 5)
         scene_update = infer_scene_update(text, ctx.author.display_name)
         if scene_update:
-            await mem.update_scene_state(ctx.channel.id, **scene_update)
+            await mem.update_scene_state(_scene_key(ctx), **scene_update)
         await safe_reply(ctx,"Fine. I'll remember it.")
     except Exception as e: log_error("remember_cmd",e)
 
@@ -7296,10 +7486,15 @@ async def forget_cmd(ctx,*,topic:str=None):
             await safe_reply(ctx, "Something from before is still being saved. I'll forget it once that's done.")
 
         async with PRIVACY_DELETION.forgetting(ctx.author.id) as fence:
+            _remember_forgotten_topic(ctx.author.id, topic)
             await VOICE_CONVERSATION.forget_call_lines(ctx.author.id)
             await fence.settled(on_wait=still_saving)
             result=await mem.forget_memory_matches(ctx.author.id, topic)
-            result["scene"] = await mem.forget_scene_state_matches(ctx.channel.id, topic)
+            # a DM's scene is kept under their user ID (as replies write it); older data may sit under the DM
+            # channel's ID, so both are cleared
+            result["scene"] = await mem.forget_scene_state_matches(_scene_key(ctx), topic)
+            if ctx.guild is None and ctx.channel.id != _scene_key(ctx):
+                result["scene"] += await mem.forget_scene_state_matches(ctx.channel.id, topic)
             result["tarot"] = await TAROT_STORE.forget(ctx.author.id, topic)
             await CHAOS.forget(ctx.author.id)
             await VOICE_CONVERSATION.features.forget_user(ctx.author.id)
@@ -7321,7 +7516,7 @@ async def memories_cmd(ctx):
         user=await _setup(ctx)
         topics=await mem.get_top_topics(ctx.author.id,4)
         memories=await mem.get_memory_bank_entries(ctx.author.id,6)
-        scene=await mem.get_scene_state(ctx.channel.id)
+        scene=await mem.get_scene_state(_scene_key(ctx))
         snapshot=_format_memory_snapshot(user,topics,memories,scene)
         if ctx.guild is None:
             await safe_reply(ctx,snapshot)
@@ -7362,7 +7557,7 @@ async def pinjoke_cmd(ctx, *, text: str = None):
 async def relationship_cmd(ctx):
     try:
         user = await _setup(ctx)
-        scene = await mem.get_scene_state(ctx.channel.id)
+        scene = await mem.get_scene_state(_scene_key(ctx))
         topics = await mem.get_top_topics(ctx.author.id, 3)
         stage, stage_desc = _progression_parts(user)
         arc = _current_arc(user)
@@ -8063,7 +8258,7 @@ async def githubissue_cmd(ctx, *, request: str = None):
 @bot.command(name="scene")
 async def scene_cmd(ctx):
     try:
-        scene = await mem.get_scene_state(ctx.channel.id)
+        scene = await mem.get_scene_state(_scene_key(ctx))
         duo = await mem.get_duo_session(ctx.channel.id)
         if not scene and not duo:
             await safe_reply(ctx, "This channel has no scene worth remembering yet.")

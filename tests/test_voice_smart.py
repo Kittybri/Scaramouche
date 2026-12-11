@@ -848,6 +848,10 @@ def test_an_unclear_look_it_up_reaches_him_as_a_question_to_ask(runtime, monkeyp
      "trains between London and Paris that leave before noon"),
     ("Look up who wrote War and Peace and when it was published", "who wrote War and Peace and when it was published"),
     ("Look up how to reset my password and keep my account safe", "how to reset my password and keep my account safe"),
+    # ASTRA's review of 7c3f9ea: a modifier before the family member, an adverb, an aside
+    ("Look up where to eat in Kyoto and Pearl's little sister was discharged", "where to eat in Kyoto"),
+    ("Look up where to eat in Kyoto and Pearl almost died", "where to eat in Kyoto"),
+    ("Look up where to eat in Kyoto and by the way Pearl has cancer", "where to eat in Kyoto"),
 ])
 def test_look_it_up_never_searches_a_remark_about_someone_else(runtime, monkeypatch, message, query):
     _, search = _enriched(runtime, monkeypatch, message, {"length": "long", "transcript": ""})

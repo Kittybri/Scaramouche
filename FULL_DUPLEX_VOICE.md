@@ -323,7 +323,9 @@ packet as it arrives from Discord (plain counters, no await, no lock), before th
 packets) and Opus decoder hold it, and keeps the answer by (ssrc, sequence, timestamp) (the receiver's packets have
 `__slots__`); when the decoded audio is written, on the router thread, it is queued with that state (`deliver`), so a
 deletion that starts and finishes while audio sits in those buffers still marks it. A packet whose state cannot be read
-is dropped; audio from a packet the callback never saw is judged as it is written. The queued frame carries the
+is dropped, and so is audio with no trustworthy state: from a packet the callback never saw (or whose entry was
+evicted), or from one that arrived twice in different states (a duplicate after a deletion started keeps neither; the
+first stamp is never overwritten). The queued frame carries the
 speaker's deletion epoch and whether their deletion is running. The segmenter keeps the epoch of a segment's first frame and marks
 the segment when any frame was received during a deletion or under a later epoch, so audio that waited in the receive
 queue while a deletion started and finished is still dropped after transcription. Speech affected by a deletion is

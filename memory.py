@@ -1804,6 +1804,22 @@ class Memory:
             await db.execute("INSERT INTO messages (user_id,channel_id,role,content,ts,bot_name) VALUES (?,?,?,?,?,?)", (user_id,channel_id,role,content,time.time(),self.bot_name))
             await db.commit()
 
+    async def add_messages(self, user_id: int, channel_id: int, items, *, still=None) -> bool:
+        """Several (role, content) messages in one transaction: all of them are saved, or none. still: checked once
+        they are written, right before they are committed; rolled back if it fails (a deletion of someone they were
+        made from started while the database was reached). True if they were saved."""
+        now = time.time()
+        async with aiosqlite.connect(self.db_path, timeout=15.0) as db:
+            await db.executemany(
+                "INSERT INTO messages (user_id,channel_id,role,content,ts,bot_name) VALUES (?,?,?,?,?,?)",
+                [(user_id, channel_id, role, content, now, self.bot_name) for role, content in items],
+            )
+            if still is not None and not still():
+                await db.rollback()
+                return False
+            await db.commit()
+        return True
+
     async def get_recent_assistant_messages(
         self,
         limit: int = 25,

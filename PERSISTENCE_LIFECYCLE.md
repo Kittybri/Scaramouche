@@ -47,23 +47,33 @@ COMPLETE job in `privacy_deletion_jobs`, kept `retention_days`, so it survives a
 is stored. The channel context also records the deletion epoch of everyone quoted in it (`channel_contributors`, taken
 before each person's check): if one of their deletions starts before the reply is made, generation reads the channel
 again without them (before each attempt and when a provider retry is withdrawn for it), discards a draft made from
-their words, and withdraws the reply if the context cannot be made current. A picture or video in the message being
-replied to carries its author's epoch the same way (`reference_contributors`): reading it, the vision call, the reply
-and its save all stop if that person's deletion starts. Commands set up a profile (`_setup`) only inside
-`PRIVACY_DELETION.writes` under the epoch the command arrived with, so a deletion that finishes while one waits is not
-undone; a deletion also removes the person's own cooldowns (`phrase_cooldowns` scoped `user:<id>`). Background features capture
+their words, and withdraws the reply if the context cannot be made current. A reread leaves out everything of a stale
+contributor (their messages, quotes of them and his replies to them, `channel_excluded`). The contributor set travels with the reply
+(`interaction.reply_contributors`): learning, the voice note, the home relay and every save stop if one of them is
+deleted meanwhile, and the saves hold a write slot of each contributor and check again right before their transaction
+commits (`Memory.add_messages(..., still=)`); plain text already made may still go out, unsaved. A picture or video in
+the message being replied to carries its author's epoch the same way (`reference_contributors`): reading it, the vision
+call, the reply and its save all stop if that person's deletion starts, and the two records of the exchange are saved in
+one transaction or not at all. Commands set up a profile (`_setup`) only inside `PRIVACY_DELETION.writes` under the
+epoch the command arrived with, reading it back inside the same write (reading makes the preferences row), so a
+deletion that finishes while one waits is not undone; a deletion also removes the person's own cooldowns (`phrase_cooldowns` scoped `user:<id>`). Background features capture
 the person's epoch when their data is loaded and recheck it, and that the record still exists, before each provider call,
 send and write: reminders (`reminder_pending`; a withdrawn reminder is neither sent nor marked done, the deletion removes
-it), proactive weather (`weather_opt_in`, rechecked right before the weather service and before each of its requests; no
-message, no cooldown row), pop quizzes (material only from the current
+it), proactive weather (their epoch and `weather_opt_in` for the same place, rechecked right before the weather service,
+after geocoding, before each of its requests and before the result is cached; no message, no cooldown row), pop quizzes (material only from the current
 channel, never a DM line in a server; `active_trivia` written inside `PRIVACY_DELETION.writes`) and fake typing.
 
 `!forget <topic>` runs inside `PRIVACY_DELETION.forgetting(user_id)`. It moves the person's deletion epoch on, so
 everything of theirs already under way (a text or voice reply being typed, generated, delivered or learned from, a
 quiz or reminder being prepared) saves nothing more, exactly as for a deletion; a text reply already made is still
 delivered, unsaved (the owner's decision). It clears their live call lines, then waits, without a time limit, until
-every other handling of theirs admitted before it has ended (the "!forget" message's own handling aside; after ten
-seconds he says he is still finishing), and only then deletes and confirms. Meanwhile their new writes wait for it (at
+every other handling of theirs admitted before it has ended (the handling of this "!forget" message and of any other
+"!forget" of theirs waiting its turn aside, `_parked`: two sent close together used to wait for each other for ever;
+after ten seconds he says he is still finishing), and only then deletes and confirms. In a DM the scene is cleared
+under their user ID, where DM replies keep it, and under the DM channel's ID for older data. For 14 days, in this
+process only and storing nothing, a message of theirs from before the forget that mentions the topic is left out
+wherever channel history is read again (the channel context, quoted messages, duo autoplay;
+`FORGOTTEN_TOPIC_SECONDS`), and so is his own reply to them that repeats it; Discord itself still holds them. Meanwhile their new writes wait for it (at
 most `fence_wait_seconds`, 60 s, then they are refused), so nothing they say after the forget is deleted with it, and
 nothing from before it can come back. A write made inside the handling of a message belongs to it: with no epoch given,
 `writes()` uses the epoch that handling was admitted under. Interaction learning also goes through a guard

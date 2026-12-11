@@ -417,9 +417,9 @@ def test_decoded_audio_carries_the_privacy_state_its_packet_arrived_with():
     state["value"] = (4, False)           # finished by the time the decoder releases it
     backend.deliver(NS(id=2), packet, FRAME * 1)
     assert backend.frames.get_nowait()[3] == (3, True)
-    # a packet the callback never saw is judged as it is written, as before
+    # a packet the callback never saw has no trustworthy state: its audio is dropped (ASTRA's review of 7c3f9ea)
     backend.deliver(NS(id=2), NS(ssrc=41, sequence=8, timestamp=1920), FRAME)
-    assert backend.frames.get_nowait()[3] == (4, False)
+    assert backend.frames.empty() and backend.metrics["unstamped_audio_drops"] == 1
     # an unreadable state drops the packet before it is buffered
     backend.privacy_state = Mock(side_effect=RuntimeError("down"))
     assert backend.stamp(2, NS(ssrc=41, sequence=9, timestamp=2880)) is False

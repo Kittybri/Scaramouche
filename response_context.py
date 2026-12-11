@@ -47,6 +47,9 @@ class ResponseRequest:
     # {person id: deletion epoch} of everyone whose Discord messages are in the channel context, filled in when it is
     # read: a deletion of one of them that starts before the reply is made means reading it again without them
     channel_contributors: dict = field(default_factory=dict)
+    # people whose deletion or topic forget started while this reply was made: their messages and quotes are left out
+    # when the channel is read again for it
+    channel_excluded: set = field(default_factory=set)
 
 
 @dataclass(frozen=True)

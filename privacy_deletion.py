@@ -45,13 +45,13 @@ class _TopicFence:
         self._user_id = user_id
 
     async def settled(self, *, on_wait=None, notice_after=10.0) -> None:
-        """Wait until nothing of theirs admitted before the forget is still under way (the forget's own handling
-        aside). on_wait() is awaited once if that takes longer than notice_after seconds."""
+        """Wait until nothing of theirs admitted before the forget is still under way (the handling of this forget
+        and of any other forget of theirs waiting its turn aside). on_wait() is awaited once if that takes longer than
+        notice_after seconds."""
         coordinator, user_id = self._coordinator, self._user_id
-        own = sum(1 for u, _ in _HELD.get() if u == user_id)
         started = time.monotonic()
         noticed = False
-        while coordinator._writers[user_id] > own:
+        while coordinator._writers[user_id] > coordinator._parked[user_id]:
             if on_wait is not None and not noticed and time.monotonic() - started >= notice_after:
                 noticed = True
                 await on_wait()
@@ -87,6 +87,11 @@ class PrivacyDeletionCoordinator:
         # A "!forget <topic>" under way for the person (see forgetting()): new writes wait for it.
         self._fencing = collections.Counter()
         self.fence_wait_seconds = 60.0
+        # Write slots held by the handling of a "!forget <topic>" of theirs, waiting its turn or running: a forget does
+        # not wait for them (two forgets sent close together used to wait for each other for ever: the first for the
+        # second's slot, the second for the first's turn). Such a handling writes nothing before its turn, and by then
+        # its epoch is out of date, so what it would save is refused.
+        self._parked = collections.Counter()
 
     def write_epoch(self, user_id: int) -> int:
         """Take this when a reply for the user starts; pass it to writes() when the reply saves anything."""
@@ -137,15 +142,22 @@ class PrivacyDeletionCoordinator:
         on, so none of it saves anything more), new writes of theirs wait until the forget is done, and settled()
         waits for what is still under way to end: deleted after that, a forgotten topic cannot come back, and nothing
         they said after the forget is deleted. Runs one at a time with their deletions."""
-        async with self._turn(user_id):
-            self._epochs[user_id] += 1
-            self._fencing[user_id] += 1
-            try:
-                yield _TopicFence(self, user_id)
-            finally:
-                self._fencing[user_id] -= 1
-                if self._fencing[user_id] <= 0:
-                    del self._fencing[user_id]
+        own = sum(1 for u, _ in _HELD.get() if u == user_id)
+        self._parked[user_id] += own
+        try:
+            async with self._turn(user_id):
+                self._epochs[user_id] += 1
+                self._fencing[user_id] += 1
+                try:
+                    yield _TopicFence(self, user_id)
+                finally:
+                    self._fencing[user_id] -= 1
+                    if self._fencing[user_id] <= 0:
+                        del self._fencing[user_id]
+        finally:
+            self._parked[user_id] -= own
+            if self._parked[user_id] <= 0:
+                del self._parked[user_id]
 
     def _owed(self, user_id: int) -> bool:
         """A deletion that could not wait for a write runs again once no write of theirs is under way and no deletion

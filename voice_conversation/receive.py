@@ -65,6 +65,7 @@ def check_dependencies():
 
 
 _UNSTAMPED = object()
+_CONFLICTING = object()
 
 
 class ReceiveBackend:
@@ -108,8 +109,14 @@ class ReceiveBackend:
             return False
         key = (packet.ssrc, packet.sequence, packet.timestamp)
         with self._stamp_lock:
-            self._stamps[key] = state
-            self._stamps.move_to_end(key)
+            first = self._stamps.get(key, _UNSTAMPED)
+            if first is _UNSTAMPED:
+                self._stamps[key] = state
+            elif first != state:
+                # a duplicate arriving in another state (a deletion started between them) must not lend its newer
+                # state to the original: neither is trusted, and the audio is dropped
+                self._stamps[key] = _CONFLICTING
+                self.metrics["privacy_stamp_conflicts"] += 1
             while len(self._stamps) > self._stamp_limit:
                 self._stamps.popitem(last=False)
         return True
@@ -119,6 +126,10 @@ class ReceiveBackend:
         key = (getattr(packet, "ssrc", None), getattr(packet, "sequence", None), getattr(packet, "timestamp", None))
         with self._stamp_lock:
             privacy = self._stamps.pop(key, _UNSTAMPED)
+        if self.privacy_state is not None and (privacy is _UNSTAMPED or privacy is _CONFLICTING):
+            # no trustworthy state from its arrival (never stamped, evicted, or stamped twice in different states)
+            self.metrics["unstamped_audio_drops"] += 1
+            return
         self.accept(member, pcm, privacy=privacy)
 
     def accept(self, member, pcm, privacy=_UNSTAMPED):
